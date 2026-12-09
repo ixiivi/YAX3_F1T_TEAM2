@@ -116,7 +116,16 @@ class PurePursuit(Node):
         p('aeb_decel', 3.0)          # [m/s^2] braking assumed for the stopping distance
         p('aeb_half_width', 0.145)   # [m] half car width 0.135 + 1 cm
         p('laser_x', 0.267)          # laser position ahead of base_link [m] (6.3 cm behind front axle)
-        p('pose_timeout', 0.5)       # [s]
+        p('pose_timeout', 0.5)       # [s] odometry older than this = no pose
+        # the map pose is AMCL's last correction (map->odom) on top of the newest odometry, so a
+        # late AMCL no longer freezes the pose: at 3-4 m/s AMCL fell 0.5 s behind, the old TF
+        # lookup said NO POSE and the car braked hard (2026-11-15). Only when AMCL has sent
+        # nothing for pose_hold_max is the pose gone
+        p('pose_hold_max', 1.5)      # [s]
+        # a new AMCL correction is eased in over this time instead of jumping (0 = at once);
+        # corrections larger than pose_blend_max_jump (a relocalization) are taken at once
+        p('pose_blend_time', 0.2)    # [s]
+        p('pose_blend_max_jump', 1.0)  # [m]
         p('accel', 6.0)              # [m/s^2] speed-up limit; the VESC speed ramp allows ~6 (2026-11-15)
         # [m/s^2] motor-controlled slow-down for space / slower corners. 3.3 on test 2026-11-14: logs
         # show the car itself stops at 3.0-3.4 m/s^2 at most, harder only locks the wheels (was STOP_DECEL 3.0)
@@ -427,6 +436,8 @@ class PurePursuit(Node):
         if VescStateStamped is not None:
             self.create_subscription(VescStateStamped, '/sensors/core', self.on_vesc, 10)
         self.pose_age = self.scan_age = self.loop_ms = None
+        self.mo_stamp, self.mo_seen = None, time.monotonic()   # last AMCL map->odom and when
+        self.mo_used, self.mo_used_t = None, 0.0               # the eased-in map->odom in use
         self.no_pose_why = ''
         self.last_fix = None        # (cm, deg) of the last drift fix, logged once
         self.v_limit = ''
@@ -688,9 +699,48 @@ class PurePursuit(Node):
         dx, dy = v * t * np.cos(th / 2.0), v * t * np.sin(th / 2.0)
         return dx + c * x - s * y, dy + s * x + c * y
 
+    def map_pose(self):
+        """Latest map pose = AMCL's map->odom (eased in) composed with the newest odometry."""
+        odom = self.lookup('odom')
+        if odom is None:
+            self.no_pose_why = 'no odom'
+            return None
+        try:
+            t = self.tf_buffer.lookup_transform('map', 'odom', Time())
+        except TransformException as e:
+            self.no_pose_why = f'no map->odom: {str(e)[:50]}'
+            return None
+        now = time.monotonic()
+        stamp = (t.header.stamp.sec, t.header.stamp.nanosec)
+        if stamp != self.mo_stamp:                   # AMCL sent something new
+            self.mo_stamp, self.mo_seen = stamp, now
+        self.pose_age = now - self.mo_seen           # how long AMCL has been silent
+        if self.pose_age > self.gp('pose_hold_max'):
+            self.no_pose_why = f'amcl silent {self.pose_age:.2f} s'
+            return None
+        tr = t.transform
+        target = (tr.translation.x, tr.translation.y, yaw_from_quat(tr.rotation))
+        cur = self.mo_used
+        blend = self.gp('pose_blend_time') or 0.0
+        if (cur is None or blend <= 0.0 or self.mode != 'drive'
+                or math.hypot(target[0] - cur[0], target[1] - cur[1]) > self.gp('pose_blend_max_jump')):
+            cur = target
+        else:
+            k = min(1.0, (now - self.mo_used_t) / blend)
+            dyaw = math.atan2(math.sin(target[2] - cur[2]), math.cos(target[2] - cur[2]))
+            cur = (cur[0] + k * (target[0] - cur[0]), cur[1] + k * (target[1] - cur[1]), cur[2] + k * dyaw)
+        self.mo_used, self.mo_used_t = cur, now
+        mx, my, myaw = cur
+        c, s = math.cos(myaw), math.sin(myaw)
+        self.no_pose_why = ''
+        return (mx + c * odom[0] - s * odom[1], my + s * odom[0] + c * odom[1],
+                math.atan2(math.sin(myaw + odom[2]), math.cos(myaw + odom[2])))
+
     def lookup(self, parent, stamp=None):
         """Pose of base_link in `parent`: latest, or at `stamp` (e.g. the scan time)."""
         main = parent == 'map' and stamp is None
+        if main and self.gp('pose_hold_max') > 0.0:
+            return self.map_pose()
         try:
             t = self.tf_buffer.lookup_transform(parent, 'base_link', stamp or Time())
         except TransformException as e:

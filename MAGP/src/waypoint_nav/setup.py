@@ -23,6 +23,7 @@ setup(
             'pure_pursuit = waypoint_nav.pure_pursuit:main',
             'rviz_waypoints = waypoint_nav.rviz_waypoints:main',
             'global_localize = waypoint_nav.global_localize:main',
+            'scan_throttle = waypoint_nav.scan_throttle:main',
         ],
     },
 )

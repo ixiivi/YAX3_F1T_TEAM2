@@ -777,12 +777,22 @@ class Panel(QtWidgets.QWidget):
         self.gpu_cb = QtWidgets.QCheckBox('위치 탐색에 GPU 사용', checked=False)
         self.gpu_cb.setToolTip('위치를 다시 찾을 때 후보 위치 계산을 GPU로 해요 (CPU와 같은 결과, 3~4배 빠름).\n'
                                '자율주행 준비 / 위치 찾기를 다시 켤 때 적용돼요.')
-        self.amcl_light_cb = QtWidgets.QCheckBox('AMCL 가볍게 (입자 1000, 레이저 60, 20 cm마다)', checked=True)
-        self.amcl_light_cb.setToolTip('AMCL 계산량을 줄여요 (끄면: 입자 2000, 레이저 180, 2.5 cm마다).\n'
-                                      '위치 추정(AMCL)을 다시 켤 때 적용돼요.')
+        # AMCL load, applied the next time 위치 추정 (AMCL) starts: normal / light / ultra
+        self.amcl_mode_cb = nofocus(QtWidgets.QComboBox())
+        # data: (launch amcl mode, scan_every). Sim 2026-11-25: every 4th scan (5 Hz there) cut the
+        # map fit 0.66 -> 0.42 with an idle CPU; use it only when the Jetson is really short of CPU
+        for label, mode in (('기본 (입자 2000, 레이저 180, 2.5 cm마다)', ('normal', 1)),
+                            ('가볍게 (입자 1000, 레이저 60, 20 cm마다)', ('light', 1)),
+                            ('아주 가볍게 (가볍게 + 스캔 2번에 1번)', ('ultra', 2)),
+                            ('아주아주 가볍게 (가볍게 + 스캔 4번에 1번)', ('ultra', 4))):
+            self.amcl_mode_cb.addItem(label, mode)
+        self.amcl_mode_cb.setCurrentIndex(1)
+        self.amcl_mode_cb.setToolTip('AMCL 계산량. 아주 가볍게는 라이다 스캔 2번 / 4번에 1번만 AMCL에 넘겨요 (40 → 20 / 10 Hz).\n'
+                                     '시뮬에서는 4번에 1번이 위치 정확도를 꽤 떨어뜨렸어요. CPU가 정말 모자랄 때만 쓰세요.\n'
+                                     '자율주행과 AEB는 그대로 40 Hz를 써요. 위치 추정(AMCL)을 다시 켤 때 적용돼요.')
         rows = [(self.avoid_cb, None), (self.reverse_cb, None),
                 (self.search_drive_cb, self.search_speed), (self.drift_cb, None),
-                (self.keep_cb, None), (self.gpu_cb, None), (self.amcl_light_cb, None),
+                (self.keep_cb, None), (self.gpu_cb, None), (QtWidgets.QLabel('AMCL'), self.amcl_mode_cb),
                 (QtWidgets.QLabel('가속 상한'), self.accel_sb),
                 (QtWidgets.QLabel('코너 상한 (횡가속)'), self.alat_sb)]
         for r, (w, extra) in enumerate(rows):
@@ -806,8 +816,8 @@ class Panel(QtWidgets.QWidget):
             lambda v: self.set_pp_param('steer_alat', f'{v:.2f}', '코너 상한'))
         self.search_drive_cb.toggled.connect(self.apply_search_drive)
         self.search_speed.valueChanged.connect(self.apply_search_drive)
-        self.amcl_light_cb.toggled.connect(lambda on: self.event_label.setText(
-            f'AMCL {"가볍게" if on else "기본"}: 위치 추정을 다시 켜면 적용돼요'))
+        self.amcl_mode_cb.currentIndexChanged.connect(lambda _: self.event_label.setText(
+            f'AMCL {self.amcl_mode_cb.currentText().split(" (")[0]}: 위치 추정을 다시 켜면 적용돼요'))
         return dlg
 
     def match_device(self):
@@ -862,7 +872,7 @@ class Panel(QtWidgets.QWidget):
             'bringup': 'ros2 launch f1tenth_stack bringup_launch.py use_joy:=false',
             'slam': f'ros2 launch slam_toolbox online_async_launch.py slam_params_file:={SLAM_PARAMS}',
             'localize': (f'ros2 launch waypoint_nav localize_launch.py map:={self.selected_map()} '
-                         f'amcl:={"light" if self.amcl_light_cb.isChecked() else "normal"}'),
+                         f'amcl:={self.amcl_mode_cb.currentData()[0]} scan_every:={self.amcl_mode_cb.currentData()[1]}'),
             # QT_FONT_DPI: the desktop text scale would crowd the RViz toolbar
             'rviz': f'env QT_FONT_DPI=60 rviz2 -d {WS}/f1tenth.rviz',
             'pp': ('ros2 run waypoint_nav pure_pursuit --ros-args '
