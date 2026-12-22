@@ -1,7 +1,7 @@
 #!/bin/bash
 # Isolated Cartographer check on the fake car.
 #   bash carto_sim.sh map  <map name> <route index> [seconds]   record a drive, build a .pbstream from
-#                                                              it, align it to the map (sim copy)
+#                                                              it, align it to the map (sim copy, carto_from_bag.sh)
 #   bash carto_sim.sh loc  <map name> <route index> [seconds] [carto|amcl] [speed]
 #                                                              localise while pure_pursuit drives,
 #                                                              error against the true pose
@@ -43,17 +43,8 @@ if [ "$MODE" = map ]; then
     -p map_yaml:=$SRC -p autostart:=true -p max_speed:=2.5 -p run_log_dir:=$D/pp_map > pp_map.log 2>&1
   sleep 6
   echo "recorded: $(ros2 bag info bag_$MAPN | grep -E 'Duration|Messages' | tr -s ' ' | tr '\n' ' ')"
-  # offline mapping: play only /scan, /odom, /tf_static
-  (timeout -s INT $((DUR+40)) ros2 launch ieee_aslam carto_mapping_launch.py from_bag:=true use_sim_time:=true > cmap.log 2>&1 &)
-  sleep 4
-  ros2 bag play bag_$MAPN --clock --topics /scan /odom /tf_static > play.log 2>&1
-  sleep 3
-  ros2 service call /finish_trajectory cartographer_ros_msgs/srv/FinishTrajectory "{trajectory_id: 0}" > /dev/null
-  ros2 service call /write_state cartographer_ros_msgs/srv/WriteState \
-    "{filename: '$D/${MAPN}_carto.pbstream', include_unfinished_submaps: true}" | grep -o "code=[0-9]*"
-  pkill -INT -f carto_mapping_launch; sleep 2
-  ls -la $D/${MAPN}_carto.pbstream
-  ros2 run ieee_aslam align_map $M $D/${MAPN}_carto.pbstream
+  # offline mapping, the way the control panel does it (its own ROS domain 88)
+  MAPS_DIR=$D ros2 run ieee_aslam carto_from_bag.sh $MAPN $D/bag_$MAPN
   echo "expected (start pose): x $SX y $SY yaw $(python3 -c "import math;print(round(math.degrees($SYAW),2))") deg"
   exit 0
 fi

@@ -1,10 +1,12 @@
 """Find where a Cartographer map sits on our slam_toolbox map, so both can share one "map" frame.
 
-usage: ros2 run ieee_aslam align_map <map.yaml> <cartographer.pbstream>
+usage: ros2 run ieee_aslam align_map <maps>/<name>.yaml <cartographer.pbstream>
 
-Writes <map>.carto.yaml next to <map>.yaml:
-    pbstream: <file name of the .pbstream, relative to the maps folder>
+Writes <maps>/carto/<name>.yaml (a sub-folder, so map lists that glob maps/*.yaml do not show it):
+    pbstream: the .pbstream, relative to that file
     x, y, yaw: pose of Cartographer's map frame (carto_map) in our map frame
+    map_origin, map_size: of <name>.yaml when aligned, so a map remade under the same name is
+                          caught (the launch refuses a stale alignment)
 The localisation launch reads it and publishes the static transform map -> carto_map.
 
 Method: the walls of the Cartographer map (rendered with cartographer_pbstream_to_ros_map) are
@@ -135,6 +137,23 @@ def align(src_pts, target, max_points=4000, seed=0):
     return distinct
 
 
+def carto_file(map_yaml):
+    """Where the alignment of <maps>/<name>.yaml lives: <maps>/carto/<name>.yaml."""
+    d, base = os.path.split(os.path.abspath(map_yaml))
+    return os.path.join(d, 'carto', base)
+
+
+def map_signature(map_yaml):
+    """Origin and image size: they change when a map is remade, not when it is edited."""
+    with open(map_yaml) as f:
+        meta = yaml.safe_load(f)
+    img = meta['image']
+    if not os.path.isabs(img):
+        img = os.path.join(os.path.dirname(os.path.abspath(map_yaml)), img)
+    w, h = Image.open(img).size
+    return [round(float(v), 4) for v in meta['origin'][:2]], [int(w), int(h)]
+
+
 def render_pbstream(pbstream, workdir, res):
     stem = os.path.join(workdir, 'carto')
     exe = '/opt/ros/humble/lib/cartographer_ros/cartographer_pbstream_to_ros_map'
@@ -170,15 +189,18 @@ def main():
             print('WARNING: the runner-up fits almost as well (symmetric track?). Check in RViz.')
     if best['inliers'] < 0.6:
         print('WARNING: under 60% of the walls match. Different track layout or a bad map?')
-    out = os.path.splitext(map_yaml)[0] + '.carto.yaml'
-    rel = os.path.relpath(pbstream, os.path.dirname(map_yaml))
+    out = carto_file(map_yaml)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    rel = os.path.relpath(pbstream, os.path.dirname(out))
+    origin, size = map_signature(map_yaml)
     with open(out, 'w') as f:
         f.write(f'# made by ieee_aslam align_map, {datetime.datetime.now():%Y-%m-%d %H:%M}\n'
                 f'# pose of Cartographer\'s map frame (carto_map) in this map\'s frame\n')
         yaml.safe_dump({'pbstream': rel, 'x': round(best['x'], 4), 'y': round(best['y'], 4),
                         'yaw': round(best['yaw'], 5),
                         'mean_wall_dist_cm': round(best['mean_dist'] * 100, 2),
-                        'inliers': round(best['inliers'], 3)}, f, sort_keys=False)
+                        'inliers': round(best['inliers'], 3),
+                        'map_origin': origin, 'map_size': size}, f, sort_keys=False)
     print(f'saved {out}')
 
 

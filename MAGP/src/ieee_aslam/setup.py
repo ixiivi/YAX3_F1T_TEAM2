@@ -13,6 +13,7 @@ setup(
         ('share/' + package_name, ['package.xml', 'README.md']),
         ('share/' + package_name + '/config', glob('config/*.lua')),
         ('share/' + package_name + '/launch', glob('launch/*.py')),
+        ('lib/' + package_name, glob('scripts/*.sh')),     # ros2 run ieee_aslam <script>.sh
     ],
     install_requires=['setuptools'],
     zip_safe=True,

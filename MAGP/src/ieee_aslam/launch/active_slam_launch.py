@@ -3,9 +3,9 @@
 
     ros2 launch ieee_aslam active_slam_launch.py map:=<maps>/<name>.yaml
 
-Needs <name>.carto.yaml next to <name>.yaml (made by `ros2 run ieee_aslam align_map`), which
+Needs <maps>/carto/<name>.yaml (made by align_map, carto_from_bag.sh or save_carto_map.sh), which
 names the .pbstream and where Cartographer's map frame sits on this map. Publishes:
-  map -> carto_map (static, from <name>.carto.yaml), carto_map -> odom (Cartographer, 50 Hz),
+  map -> carto_map (static, from carto/<name>.yaml), carto_map -> odom (Cartographer, 50 Hz),
   /map (map_server, the same map as with AMCL), /amcl_pose (carto_bridge, for pure_pursuit).
 global_localize finds the start pose by scan matching and sends it on /initialpose, which
 carto_bridge turns into a new localisation trajectory (RViz "2D Pose Estimate" works the same).
@@ -20,18 +20,23 @@ from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from ieee_aslam.align_map import carto_file, map_signature
+
 
 def nodes(context):
     map_yaml = os.path.abspath(LaunchConfiguration('map').perform(context))
     sim = LaunchConfiguration('use_sim_time').perform(context).lower() == 'true'
-    align_file = os.path.splitext(map_yaml)[0] + '.carto.yaml'
+    align_file = carto_file(map_yaml)
     if not os.path.exists(align_file):
         raise RuntimeError(
-            f'{align_file} 없음: 이 맵용 Cartographer 맵이 아직 없어요. carto_mapping_launch.py로 '
-            f'맵을 만들고 save_carto_map.sh <이름> <이 맵 이름> 으로 저장, 정렬하세요.')
+            f'{align_file} 없음: 이 맵용 Cartographer 맵이 아직 없어요. 제어판에서 SLAM으로 맵을 '
+            f'만들면 같이 만들어져요 (ieee_aslam README).')
     with open(align_file) as f:
         al = yaml.safe_load(f)
-    pbstream = os.path.join(os.path.dirname(map_yaml), al['pbstream'])
+    if 'map_origin' in al and list(map_signature(map_yaml)) != [al['map_origin'], al['map_size']]:
+        raise RuntimeError(f'{align_file}는 예전 {os.path.basename(map_yaml)} 맵에 맞춘 거예요 '
+                           '(맵을 다시 만들었어요). Cartographer 맵도 다시 만드세요.')
+    pbstream = os.path.join(os.path.dirname(align_file), al['pbstream'])
     if not os.path.exists(pbstream):
         raise RuntimeError(f'{pbstream} 없음 ({align_file}에 적힌 파일)')
     config = os.path.join(get_package_share_directory('ieee_aslam'), 'config')
