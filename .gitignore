@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# rosbag recordings (record_bag.sh), large
+MAGP/bags/
