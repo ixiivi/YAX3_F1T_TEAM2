@@ -115,6 +115,11 @@ class PurePursuit(Node):
         p('aeb_delay', 0.15)         # [s] scan + command latency before the brake acts
         p('aeb_decel', 3.0)          # [m/s^2] braking assumed for the stopping distance
         p('aeb_half_width', 0.145)   # [m] half car width 0.135 + 1 cm
+        # AEB slow-down: when braking at this rate still stops in front of the obstacle, ramp the
+        # speed down by motor speed control instead of the full brake current. Speed 0 at 4 m/s
+        # locked the wheels (wheel speed fell 10-19 m/s^2, car slid off the line, 2026-12-22);
+        # the car itself stops at about 3-4 m/s^2. 0 = always the full brake (old behaviour)
+        p('aeb_brake_decel', 4.0)    # [m/s^2]
         p('laser_x', 0.267)          # laser position ahead of base_link [m] (6.3 cm behind front axle)
         p('pose_timeout', 0.5)       # [s] odometry older than this = no pose
         # the map pose is AMCL's last correction (map->odom) on top of the newest odometry, so a
@@ -804,21 +809,38 @@ class PurePursuit(Node):
         if len(p) == 0:
             return None
         k = math.tan(steer) / self.wheelbase
-        d = np.arange(step, travel + step * 0.5, step)
+        # only points the swept body can cover (2026-12-24: at 4.5 m/s the full check took
+        # 7 ms per arc and 88 ms for the 13-arc escape search, the 25 ms loop ran 48-93 ms).
+        # Straight: the band |y| < hw. Turning: the body turns about the fixed centre (0, R), so
+        # it only covers radii from |R| - hw (side next to the centre, at x = 0) to the far
+        # corner. The same hits as before, just without the points that can never be hit.
         if abs(k) < 1e-6:
-            px, py, th = d, np.zeros_like(d), np.zeros_like(d)
+            p = p[np.abs(p[:, 1]) < hw]
         else:
-            th = k * d
-            px, py = np.sin(th) / k, (1.0 - np.cos(th)) / k
-        c, s = np.cos(th)[:, None], np.sin(th)[:, None]
-        dx, dy = p[None, :, 0] - px[:, None], p[None, :, 1] - py[:, None]
-        hit = inside(c * dx + s * dy, -s * dx + c * dy)   # (steps, points)
-        steps = hit.any(axis=1)
-        if not steps.any():
+            r_turn = 1.0 / k
+            rho = np.hypot(p[:, 0], p[:, 1] - r_turn)
+            a = abs(r_turn)
+            p = p[(rho > a - hw - 1e-6) & (rho < math.hypot(max(front, rear), a + hw) + 1e-6)]
+        if len(p) == 0:
             return None
-        first = int(np.argmax(steps))
-        self.aeb_hit_pts = p[hit[first]]
-        return float(front + d[first] - step)
+        d_all = np.arange(step, travel + step * 0.5, step)
+        chunk = 25                     # steps at a time: stop at the first chunk that hits
+        for j in range(0, len(d_all), chunk):
+            d = d_all[j:j + chunk]
+            if abs(k) < 1e-6:
+                px, py, th = d, np.zeros_like(d), np.zeros_like(d)
+            else:
+                th = k * d
+                px, py = np.sin(th) / k, (1.0 - np.cos(th)) / k
+            c, s = np.cos(th)[:, None], np.sin(th)[:, None]
+            dx, dy = p[None, :, 0] - px[:, None], p[None, :, 1] - py[:, None]
+            hit = inside(c * dx + s * dy, -s * dx + c * dy)   # (steps, points)
+            steps = hit.any(axis=1)
+            if steps.any():
+                first = int(np.argmax(steps))
+                self.aeb_hit_pts = p[hit[first]]
+                return float(front + d[first] - step)
+        return None
 
     def escape_steer(self, steer, reach):
         """The steering closest to the wanted one whose path is free for reach, or None. Lets the
@@ -1036,6 +1058,13 @@ class PurePursuit(Node):
                 if self.gp('escape_keep_speed') and v_esc > self.min_speed and keep > v_esc:
                     self.speed_cmd = keep
                     self.v_limit = 'escape:keep'
+                elif self.speed_cmd > v_esc and self.gp('aeb_brake_decel') > 0.0:
+                    # down to the escape speed at aeb_brake_decel, not in one step: 4.3 -> 0.67 m/s
+                    # at once locked the wheels (2026-12-22). Safe: the escape arc was checked free
+                    # for the stopping distance of the current speed, and is checked every cycle
+                    v_now = min(self.speed_cmd, getattr(self, 'odom_v', None) or self.speed_cmd)
+                    self.speed_cmd = max(v_esc, v_now - self.gp('aeb_brake_decel') * self.dt)
+                    self.v_limit = 'escape'
                 else:
                     self.speed_cmd = min(self.speed_cmd, v_esc) if self.speed_cmd > v_esc else self.ramp(v_esc)
                     self.v_limit = 'escape'
@@ -1052,7 +1081,30 @@ class PurePursuit(Node):
                 and self.start_backoff(steer, f'벽 앞에서 AEB {self.gp("aeb_backoff_after"):.1f}초 정지')):
             self.aeb_since = None
             return
+        if self.aeb_slow_down(steer, hit):
+            return
         return self.stop(f'AEB obstacle {hit - self.car_front:.2f} m ahead of bumper')
+
+    def aeb_slow_down(self, steer, hit):
+        """Brake for an AEB hit at aeb_brake_decel by motor speed control, keeping the steering,
+        when that still stops in time: the full brake current at speed locks the wheels, the car
+        slides and steers no more. False (the caller brakes fully) when it would not stop in time,
+        near walking pace, or with aeb_brake_decel 0."""
+        a = self.gp('aeb_brake_decel')
+        v = max(self.speed_cmd, getattr(self, 'odom_v', None) or 0.0)
+        gap = hit - self.car_front - self.aeb_base
+        if a <= 0.0 or v <= self.min_speed or v * self.aeb_delay + v * v / (2.0 * a) > gap:
+            return False
+        # from the lower of command and wheel speed: commanding above the car's speed would not
+        # brake at all, far below it brakes as hard as speed 0
+        v_next = min(self.speed_cmd, v) - a * self.dt
+        if v_next < self.min_speed:
+            return False
+        self.speed_cmd = v_next
+        self.v_limit = 'AEB'
+        self.status = f'AEB braking {v:.1f} m/s, obstacle {hit - self.car_front:.2f} m ahead of bumper'
+        self.drive(v_next, steer)
+        return True
 
     def start_backoff(self, steer, why):
         """Back up until a forward way is free (aeb_backoff_dist..aeb_backoff_max_dist), wheels
