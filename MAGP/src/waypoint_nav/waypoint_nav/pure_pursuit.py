@@ -60,7 +60,8 @@ except ImportError:  # pragma: no cover
     VescStateStamped = None
 
 from waypoint_nav.global_localize import initial_pose_msg
-from waypoint_nav.path_tools import BOOST, BOOST_ACCEL, BRAKE, BRAKE_DECEL, STOP_DECEL
+from waypoint_nav.car_limits import car_limits_file, load_car_limits
+from waypoint_nav.path_tools import BOOST, BRAKE
 from waypoint_nav.run_log import RunLog
 from waypoint_nav.scan_match import MapMatcher, scan_rays
 
@@ -83,6 +84,37 @@ def load_waypoints(path):
     return xy, v
 
 
+def replan_speeds(path, accel, stop_decel, boost_accel, brake_decel, grip):
+    """(speeds, zones, note) of a saved route planned again with these car limits: the route's
+    top speed, lowest speed and lateral accel from <route>.edit.json, speed-up / slow-down
+    PLAN_SHARE of accel / stop_decel, the full-throttle / full-brake marks of the CSV. None
+    with the reason when the route has no saved plan (saved before 2026-12-18, or the CSV was
+    changed by hand after saving): then it drives the CSV speeds as they are."""
+    from waypoint_nav import route_plan
+    from waypoint_nav.path_tools import plan_rates, race_profile, read_csv, read_marks
+    plan, closed = route_plan.saved_route(os.path.expanduser(path))
+    if not all(k in plan for k in ('vmax', 'vmin', 'alat')) or closed is None:
+        return None, None, '경로 계획값이 없어서 (.edit.json 없음 또는 CSV가 저장 뒤 바뀜) CSV 속도 그대로'
+    xy = read_csv(os.path.expanduser(path))
+    # the editor's own path from its points: the CSV keeps 0.1 mm, which shakes the curvature
+    # (and so corner speeds by up to 0.17 m/s); used when it is the CSV's path within 1 mm
+    from waypoint_nav.path_tools import build_path
+    kept = route_plan.saved_edit(os.path.expanduser(path))
+    try:
+        exact = build_path(kept['points'], closed, set(kept.get('straight', [])))[0]
+        if exact.shape == xy.shape and np.abs(exact - xy).max() < 1e-3:
+            xy = exact
+    except (KeyError, ValueError, TypeError, IndexError):
+        pass
+    alon, abrake = plan_rates(accel, stop_decel)
+    v, zone = race_profile(xy, closed, plan['vmax'], plan['vmin'], plan['alat'], alon, abrake,
+                           read_marks(os.path.expanduser(path)), boost_accel, brake_decel,
+                           stop_decel, grip)
+    note = (f'speed-up {alon:.2f}, slow-down {abrake:.2f} (0.9 x car), lateral {plan["alat"]:.2f}, '
+            f'grip {grip:g}' + (' (off)' if grip <= 0 else ''))
+    return v, zone, note
+
+
 def load_zones(path):
     """The editor's zone column: 'boost' / 'brake' where the car drives flat out, else ''."""
     with open(os.path.expanduser(path)) as f:
@@ -90,9 +122,31 @@ def load_zones(path):
 
 
 class PurePursuit(Node):
+    def replan_route(self, wp_file):
+        gp = self.gp
+        v, zone, note = replan_speeds(wp_file, gp('accel'), gp('stop_decel'), gp('boost_accel'),
+                                      gp('brake_decel'), gp('grip'))
+        if v is None or len(v) != len(self.v_ref):
+            self.get_logger().warn(f'route speeds not re-planned: {note}')
+            return
+        ds = np.linalg.norm(np.diff(self.xy, axis=0, append=self.xy[:1]), axis=1)[:len(v) - (not self.closed)]
+
+        def lap(s):
+            s = np.asarray(s, float)
+            mid = (s + np.roll(s, -1)) / 2 if self.closed else (s[:-1] + s[1:]) / 2
+            return float(np.sum(ds / np.maximum(mid, 1e-3)))
+        self.get_logger().info(
+            f'route speeds re-planned with the car limits: {note}; '
+            f'{self.v_ref.min():.2f}..{self.v_ref.max():.2f} -> {v.min():.2f}..{v.max():.2f} m/s, '
+            f'planned lap {lap(self.v_ref):.2f} -> {lap(v):.2f} s')
+        self.v_ref, self.zone = np.asarray(v, float), np.asarray(zone, dtype=object)
+
     def __init__(self):
         super().__init__('pure_pursuit')
         p = self.declare_parameter
+        # 차 한계 defaults from car_limits.yaml, so every panel and a plain ros2 run drive alike;
+        # a -p on the command line still wins
+        car = load_car_limits()
         p('waypoint_file', '')
         p('map_yaml', '')            # enables obstacle bypass and localization recovery
         p('max_speed', 1.0)          # hard cap on top of the CSV speeds [m/s]
@@ -131,16 +185,21 @@ class PurePursuit(Node):
         # corrections larger than pose_blend_max_jump (a relocalization) are taken at once
         p('pose_blend_time', 0.2)    # [s]
         p('pose_blend_max_jump', 1.0)  # [m]
-        p('accel', 6.0)              # [m/s^2] speed-up limit; the VESC speed ramp allows ~6 (2026-11-15)
-        # [m/s^2] motor-controlled slow-down for space / slower corners. 3.3 on test 2026-11-14: logs
-        # show the car itself stops at 3.0-3.4 m/s^2 at most, harder only locks the wheels (was STOP_DECEL 3.0)
-        p('stop_decel', 3.3)
+        p('accel', car['accel'])     # [m/s^2] speed-up limit; the VESC speed ramp allows ~6 (2026-11-15)
+        # [m/s^2] motor-controlled slow-down for space / slower corners (3.3, measured 2026-11-14).
+        # The editor plans with the same car_limits.yaml value: change it there, not with -p
+        p('stop_decel', car['stop_decel'])
         # full-throttle / full-brake zones from the waypoint editor's marks (zone column). The
-        # editor plans with the same path_tools values: change them there, not with -p
-        p('boost_accel', BOOST_ACCEL)  # [m/s^2] speed-up in a full-throttle zone, steering centred
-        p('brake_decel', BRAKE_DECEL)  # [m/s^2] slow-down in a full-brake zone
+        # editor plans with the same car_limits.yaml values: change them there, not with -p
+        p('boost_accel', car['boost_accel'])  # [m/s^2] speed-up in a full-throttle zone, steering centred
+        p('brake_decel', car['brake_decel'])  # [m/s^2] slow-down in a full-brake zone
+        p('grip', car['grip'])       # [m/s^2] floor grip for the route re-plan (friction circle), 0 = off
+        # plan the route's speeds again at start with the car limits above (speed-up / slow-down
+        # = PLAN_SHARE of accel / stop_decel, the friction circle at grip), keeping its own top
+        # speed, lowest speed and lateral accel from <route>.edit.json. false = the CSV as saved
+        p('replan', True)
         # in a full-throttle zone this replaces steer_alat (corner exits speed up early); 0 = off
-        p('boost_steer_alat', 8.0)   # [m/s^2] (rubber floor, 2026-11-15)
+        p('boost_steer_alat', car['boost_steer_alat'])   # [m/s^2] (rubber floor, 2026-11-15)
         # target the CSV speed this far ahead [s of driving]: speeds up before the faster part
         # and honours any slower point within it early. Off by default: in a lap simulation
         # (2026-11-09) 0.3 s made every corner apex 0.3-0.4 m/s too fast for the CSV's lateral
@@ -246,7 +305,7 @@ class PurePursuit(Node):
         # the speed the car can turn at with the steering it is about to use: at full lock and
         # 2.95 m/s it slid 1.5 m off the course (2026-11-10). v <= sqrt(steer_alat * radius)
         # 8 on the rubber floor (2026-11-15): corners peaked at about 8 m/s^2 without sliding
-        p('steer_alat', 8.0)         # [m/s^2] 0 = off
+        p('steer_alat', car['steer_alat'])   # [m/s^2] 0 = off
         p('resume_fit', 0.6)         # needed after relocalizing to drive on
         p('accept_fit', 0.75)        # a local re-search result is trusted from this fit on
         # a car or a box in the lane is not on the map, but a pose shifted sideways can lay its
@@ -343,6 +402,8 @@ class PurePursuit(Node):
         self.xy, self.v_ref = load_waypoints(wp_file)
         self.zone = load_zones(wp_file)
         self.closed = np.linalg.norm(self.xy[0] - self.xy[-1]) < 0.5
+        if gp('replan'):
+            self.replan_route(wp_file)
         csv_max = float(self.v_ref.max() * gp('speed_scale'))
         if gp('max_speed') > csv_max + 1e-6:
             self.get_logger().warn(
@@ -375,14 +436,19 @@ class PurePursuit(Node):
         self.car_half_width = gp('car_half_width')
         self.pose_timeout = gp('pose_timeout')
         self.accel, self.stop_decel = gp('accel'), gp('stop_decel')
-        # the panel changes accel while driving (ros2 param set): keep self.accel in step
+        self.get_logger().info(
+            'car limits [m/s^2] (' + car_limits_file() + ', a -p wins): ' + ', '.join(
+                f'{n} {gp(n):.2f}' for n in ('accel', 'stop_decel', 'steer_alat', 'boost_steer_alat',
+                                             'boost_accel', 'brake_decel')))
+        # the panel changes accel / stop_decel while driving (ros2 param set): keep them in step
         from rclpy.parameter import Parameter
         from rcl_interfaces.msg import SetParametersResult
 
         def on_params(params):
             for prm in params:
-                if prm.name == 'accel' and prm.type_ in (Parameter.Type.DOUBLE, Parameter.Type.INTEGER):
-                    self.accel = float(prm.value)
+                if prm.name in ('accel', 'stop_decel') and prm.type_ in (Parameter.Type.DOUBLE,
+                                                                       Parameter.Type.INTEGER):
+                    setattr(self, prm.name, float(prm.value))
             return SetParametersResult(successful=True)
         self.add_on_set_parameters_callback(on_params)
         self.dt = 1.0 / gp('rate')

@@ -19,6 +19,7 @@
   <exec_depend>nav2_lifecycle_manager</exec_depend>
   <exec_depend>python3-matplotlib</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-pyqt5</exec_depend>
 
   <export>

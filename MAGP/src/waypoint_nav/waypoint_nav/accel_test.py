@@ -410,6 +410,16 @@ def plot(res, path):
     plt.close(fig)
 
 
+def write_summary(res, path):
+    """The summary as JSON beside the bag (the control panel offers its suggestions from it)."""
+    import json
+    try:
+        with open(path, 'w') as f:
+            json.dump(res['summary'], f, indent=1)
+    except OSError:
+        pass
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('bag', nargs='?')
@@ -423,6 +433,7 @@ def main(argv=None):
         return 1
     res = analyse(bag, args.t_from, args.t_to)
     print(report(res, bag))
+    write_summary(res, os.path.join(bag, 'accel_test.json'))
     if not args.no_plot:
         png = os.path.join(bag, 'accel_test.png')
         plot(res, png)

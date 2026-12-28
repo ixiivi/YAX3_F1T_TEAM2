@@ -20,6 +20,7 @@ import time
 import rclpy
 import rclpy.executors
 from ackermann_msgs.msg import AckermannDriveStamped
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 from PyQt5 import QtCore, QtGui, QtWidgets
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -30,10 +31,16 @@ from vesc_msgs.msg import VescStateStamped
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import keyboard_teleop as kt  # noqa: E402  (speed steps / ramps shared with the terminal teleop)
+from waypoint_nav import route_plan  # noqa: E402
+from waypoint_nav.car_limits import PLAN_SHARE, car_limits_file, load_car_limits, save_car_limit  # noqa: E402
 
 WS = os.path.expanduser('~/MAGP/MAGP')
 MAPS = os.path.join(WS, 'maps')
 WPS = os.path.join(WS, 'waypoints')
+# SLAM drives are recorded here (bags/slam_<time>/seg_NN, one segment per 맵 저장) when the
+# IEEE ieee_aslam package is installed: its Cartographer map is built from them after each save
+BAGS = os.path.join(WS, 'bags')
+BAG_TOPICS = '/scan /odom /tf /tf_static /sensors/imu/raw /sensors/core'
 LOGS = os.path.join(WS, 'logs')
 LOG_DIR = os.path.join(LOGS, time.strftime('%Y%m%d_%H%M%S'))  # this panel's copies of the log tabs
 LOG_FILE_MAX = 50_000_000   # [characters] per log file
@@ -58,6 +65,27 @@ REST_CURRENT = 1.0   # [A] above this the voltage sags, so the charge estimate i
 LIPO_SOC = [(3.27, 0), (3.61, 5), (3.69, 10), (3.71, 15), (3.73, 20), (3.75, 25), (3.77, 30),
             (3.79, 35), (3.80, 40), (3.82, 45), (3.84, 50), (3.85, 55), (3.87, 60), (3.91, 65),
             (3.95, 70), (3.98, 75), (4.02, 80), (4.08, 85), (4.11, 90), (4.15, 95), (4.20, 100)]
+# 위치 추정 / 주행 제어 choices: (key, combo text, short name for the event line, package or None).
+# MAGP's own (the first) is selected every time the panel starts; an IEEE 2027 one is greyed
+# out (tooltip: 준비 중) until its package is built and sourced (checked once at start)
+LOC_ALGOS = [('amcl', 'AMCL (MAGP)', 'AMCL', None),
+             # key stays 'aslam': the package is ieee_aslam (Cartographer pure localization)
+             ('aslam', 'Cartographer (IEEE)', 'Cartographer', 'ieee_aslam')]
+DRIVE_ALGOS = [('pure_pursuit', 'Pure Pursuit (MAGP)', 'Pure Pursuit', None),
+               ('mppi', 'MPPI (IEEE)', 'MPPI', 'ieee_mppi')]
+# those choices as buttons joined side by side (Panel._segmented): the outer corners rounded,
+# the chosen one blue, the others grey. Disabled + chosen = locked while its program runs
+SEGMENT_STYLE = (
+    'QPushButton { border: 1px solid #9e9e9e; border-radius: 0; background: #e0e0e0;'
+    ' color: #8a8a8a; padding: 3px 8px; }'
+    'QPushButton#segFirst { border-top-left-radius: 5px; border-bottom-left-radius: 5px; }'
+    'QPushButton#segMid, QPushButton#segLast { border-left: none; }'
+    'QPushButton#segLast { border-top-right-radius: 5px; border-bottom-right-radius: 5px; }'
+    'QPushButton:hover:enabled:!checked { background: #eceff1; color: #424242; }'
+    'QPushButton:checked { background: #1565c0; border-color: #1565c0; color: white;'
+    ' font-weight: bold; }'
+    'QPushButton:checked:disabled { background: #6f93bf; border-color: #6f93bf; }'
+    'QPushButton:disabled:!checked { color: #bdbdbd; }')
 
 
 def map_label(path):
@@ -82,6 +110,15 @@ def waypoint_problem(map_name, wp_path):
     if points < 2:
         return f'{name} 이(가) 비어 있어요. "웨이포인트 편집"으로 다시 만드세요.'
     return None
+
+
+def ros_package_installed(name):
+    """The ROS package is built and sourced (same lookup as ros2 pkg prefix)."""
+    try:
+        get_package_prefix(name)
+        return True
+    except PackageNotFoundError:
+        return False
 
 
 def remote_server_running():
@@ -124,6 +161,9 @@ def map_files(map_yaml):
     stem = os.path.basename(map_yaml)[:-5]
     mine = sorted(p for p in glob.glob(f'{MAPS}/*') if os.path.isfile(p) and (
         os.path.basename(p).startswith(stem + '.') or os.path.basename(p) == f'{stem}_orig.pgm'))
+    # its Cartographer map (IEEE ieee_aslam): maps/carto/<stem>.yaml and .pbstream
+    mine += [p for p in (f'{MAPS}/carto/{stem}.yaml', f'{MAPS}/carto/{stem}.pbstream')
+             if os.path.isfile(p)]
     stems = [os.path.basename(y)[:-5] for y in glob.glob(f'{MAPS}/*.yaml')]
     wps = []
     for p in sorted(glob.glob(f'{WPS}/{glob.escape(stem)}_*')):
@@ -443,8 +483,9 @@ class Panel(QtWidgets.QWidget):
         # short tab names, so all the log tabs fit beside each other, in the order they are used.
         # 맵·위치 shows 맵 저장 (right after SLAM) and 위치 찾기 (after AMCL)
         for key, label in [('bringup', 'Driver'), ('slam', 'SLAM'), ('localize', 'AMCL'),
-                           ('tool', '맵·위치'), ('rviz', 'RViz'), ('map_editor', '맵 편집'),
-                           ('editor', '웨이포인트'), ('pp', '자율주행'), ('joy', '조이스틱')]:
+                           ('tool', '맵·위치'), ('carto', 'Carto'), ('rviz', 'RViz'), ('map_editor', '맵 편집'),
+                           ('editor', '웨이포인트'), ('pp', '자율주행'), ('joy', '조이스틱'),
+                           ('straight', '직선')]:
             log = QtWidgets.QPlainTextEdit(readOnly=True)
             log.setMaximumBlockCount(3000)
             log.setFont(fixed_font())
@@ -454,6 +495,18 @@ class Panel(QtWidgets.QWidget):
             pr = Proc(label, log, key)
             pr.changed.connect(self.refresh)
             self.procs[key] = pr
+        # the SLAM drive's recording for the Cartographer map (no tab; its log file is kept)
+        self.carto_ok = ros_package_installed('ieee_aslam')
+        bag_log = QtWidgets.QPlainTextEdit(readOnly=True)
+        bag_log.setMaximumBlockCount(500)
+        self.procs['bag'] = Proc('녹화', bag_log, 'bag')
+        self.procs['bag'].changed.connect(self.refresh)
+        self.bag_session, self.bag_segs = None, []   # this SLAM run's folder and its segments
+        self.bag_more = False         # start the next segment once the current one has closed
+        self.carto_pending = None     # (map name, segments): build once the map is saved
+        self.carto_rec_map = None     # map name while "Carto 맵: 주행 녹화" records
+        self.straight_bag = None      # 직선 가감속 테스트: its recording,
+        self.straight_stage = None    # and where it is: record, drive, closing, analyse
 
         lay = QtWidgets.QVBoxLayout(self)
         lay.addLayout(self._status_row())
@@ -579,6 +632,19 @@ class Panel(QtWidgets.QWidget):
         self.map_edit_btn.setToolTip('벽 지우기/그리기. 처음 저장할 때 원본을 <맵>_orig.pgm으로 보관해요.\n'
                                      '저장한 맵은 위치 추정을 다시 켜야 적용돼요.')
         g.addWidget(self.map_edit_btn, 2, 1, 1, 2)
+        # Cartographer map (IEEE ieee_aslam) for a map made earlier; SLAM + 맵 저장 makes it anyway
+        if self.carto_ok:
+            self.carto_map_btn = self._button('Carto 맵: 맵 그림으로', self.carto_from_map)
+            self.carto_map_btn.setToolTip(
+                '선택한 맵의 Cartographer 맵을 차 없이 만들어요 (1~2분, Carto 탭).\n'
+                '가상의 차가 웨이포인트를 따라 맵 그림 위를 달리며 라이다를 흉내 내요.\n'
+                '맵 그림의 오차도 그대로 따라와요: 트랙에 갈 수 있으면 "주행 녹화"가 더 좋아요.')
+            g.addWidget(self.carto_map_btn, 3, 0)
+            self.carto_rec_btn = self._button('Carto 맵: 주행 녹화', self.toggle_carto_rec)
+            self.carto_rec_btn.setToolTip(
+                '위치 추정을 켠 채로 트랙을 천천히 1~2바퀴 도는 동안 녹화해요.\n'
+                '한 번 더 누르면 녹화를 끝내고 그 맵의 Cartographer 맵을 만들어요 (Carto 탭).')
+            g.addWidget(self.carto_rec_btn, 3, 1, 1, 2)
         g.setColumnStretch(0, 1)
         return box
 
@@ -599,9 +665,16 @@ class Panel(QtWidgets.QWidget):
         self.wp_cb = self._combo()
         g.addWidget(QtWidgets.QLabel('웨이포인트'), 0, 0)
         g.addWidget(self.wp_cb, 0, 1, 1, 3)
-        g.addWidget(QtWidgets.QLabel('최고 속도'), 1, 0)
+        # a car limit (each run, pure_pursuit max_speed); also the route top speed the waypoint
+        # editor plans with when opened from here
+        vmax_label = QtWidgets.QLabel('차 최고 속도')
+        g.addWidget(vmax_label, 1, 0)
         self.vmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=6.0, singleStep=0.1, value=1.0,
                                              suffix=' m/s')
+        self.vmax.setToolTip('차 한계: 자율주행을 켤 때마다 적용돼요. 경로(CSV) 속도가 더 낮으면 경로가 정해요.\n'
+                             '웨이포인트 편집기를 열 때 그 경로의 경로 최고 속도로도 넘어가요.\n'
+                             '그래서 경로를 만든 뒤 여기만 올리면 빨라지지 않아요. 경로를 다시 저장하세요.')
+        vmax_label.setToolTip(self.vmax.toolTip())
         g.addWidget(self.vmax, 1, 1, 1, 3)
         # button colours follow the pad: X blue 위치 찾기, A green 출발, Y yellow 정지, B red E-STOP
         self.reloc_btn = self._button('위치 찾기', self.relocalize, '#1565c0')
@@ -616,7 +689,8 @@ class Panel(QtWidgets.QWidget):
         # driving options live in a settings popup (one gear button instead of a column of boxes)
         self.settings_dlg = self._settings_dialog()
         self.settings_btn = self._button('\u2699\ufe0f 주행 설정', self.settings_dlg.show)
-        self.settings_btn.setToolTip('장애물 우회, 후진, 위치 찾는 동안 주행, 위치 보정, AMCL 가볍게')
+        self.settings_btn.setToolTip('위치 추정 / 주행 제어 선택, 장애물 우회, 후진, 위치 찾는 동안 주행, '
+                                     '위치 보정, AMCL 가볍게')
         g.addWidget(self.settings_btn, 4, 0, 1, 4)
         # the node's own status lines are in the 자율주행 log tab; here only the last event
         self.event_label = QtWidgets.QLabel('')
@@ -624,7 +698,130 @@ class Panel(QtWidgets.QWidget):
         self.event_label.setStyleSheet('color:#e65100; font-weight:bold')
         g.addWidget(self.event_label, 5, 0, 1, 4)
         g.setRowStretch(6, 1)
+        # connected last: algo_changed touches the settings popup, its button and the event line
+        for grp in (self.loc_algo_grp, self.drive_algo_grp):
+            grp.buttonToggled.connect(lambda _b, on: on and self.algo_changed())
+        # the limit line follows the route, both sides' boxes, and a route the editor saved
+        self.wp_cb.currentIndexChanged.connect(self.update_limit_label)
+        # (not 'box': that name holds this group box, returned below)
+        for spin in (self.vmax, self.accel_sb, self.alat_sb, self.decel_sb):
+            spin.valueChanged.connect(self.update_limit_label)
+        self.procs['editor'].changed.connect(self.update_limit_label)
+        self.algo_changed()
         return box
+
+    def update_limit_label(self, *_):
+        """The table under the car limits in 주행 설정: with the chosen route, both sides of each
+        limit and the one that actually holds the car back (경로 = route plan, 차 = car limit).
+        The car follows the lower of the two."""
+        wp = self.wp_cb.currentData()
+        if not wp:
+            self.limit_label.setText('실제로 걸리는 값: 웨이포인트를 고르면 나와요')
+            return
+        plan = route_plan.saved_plan(wp)
+        mppi = self.drive_algo() == 'mppi'   # it is given only max_speed
+        # (name, unit, route side or None when unknown, car side)
+        rows = [('최고 속도', 'm/s', route_plan.route_top_speed(wp), self.vmax.value())]
+        if not mppi:
+            # pure_pursuit plans the route again at start with PLAN_SHARE of the car's speed-up /
+            # slow-down (a route without a saved plan keeps its CSV speeds: unknown here)
+            share = (lambda sb: PLAN_SHARE * sb.value()) if plan else (lambda sb: None)
+            rows += [('가속', 'm/s²', share(self.accel_sb), self.accel_sb.value()),
+                     ('감속', 'm/s²', share(self.decel_sb), self.decel_sb.value()),
+                     ('코너 횡가속', 'm/s²', plan.get('alat'), self.alat_sb.value())]
+        table = []
+        for name, unit, route, car in rows:
+            if route is None:
+                value, side = car, '차'
+            else:
+                value, side = (route, '경로') if route < car - 1e-9 else (car, '차')
+            table.append(f'<tr><td>{name}</td><td align=right>'
+                         + ('?' if route is None else f'{route:.2f}')
+                         + f'</td><td align=right>&nbsp;&nbsp;{car:.2f}</td>'
+                         f'<td align=right>&nbsp;&nbsp;<b>{value:.2f}</b> {unit} ({side})</td></tr>')
+        notes = []
+        if mppi:
+            notes.append('MPPI에는 최고 속도만 넘겨요.')
+        elif not plan:
+            notes.append('? = 이 경로는 경로 계획값 없이 저장됐어요 (CSV 속도 그대로 달려요). '
+                         '편집기에서 다시 저장하면 나와요.')
+        else:
+            notes.append(f'경로 가속·감속 = 차 × {PLAN_SHARE:g}: 자율주행을 켤 때 경로 속도를 '
+                         '이 값과 바닥 그립으로 다시 계산해요.')
+        top = rows[0][2]
+        if top is not None and self.vmax.value() > top + 1e-9:
+            notes.append(f'차 최고 속도를 경로 최고 속도 {top:.2f}보다 올려도 빨라지지 않아요. '
+                         '경로를 편집기에서 다시 저장하세요.')
+        if self.procs['pp'].running():
+            notes.append('켜져 있는 자율주행은 켤 때의 경로와 최고 속도를 계속 써요.')
+        self.limit_label.setText(
+            f'<b>실제로 걸리는 값</b> ({os.path.basename(wp)}, 경로·차 중 낮은 쪽)'
+            '<table cellspacing=0 cellpadding=3><tr><th></th><th align=right>&nbsp;&nbsp;경로</th><th align=right>&nbsp;&nbsp;차</th>'
+            '<th align=right>실제</th></tr>' + ''.join(table) + '</table>'
+            + '<br>'.join(f'<span style="color:#757575">· {n}</span>' for n in notes))
+        dlg = getattr(self, 'settings_dlg', None)   # not yet while the popup is being built
+        if dlg is not None and dlg.isVisible():
+            QtCore.QTimer.singleShot(0, dlg.adjustSize)   # fit the new table, no empty space
+
+    def _segmented(self, choices):
+        """위치 추정 / 주행 제어 choice: buttons joined side by side, the chosen one blue, the
+        others grey, every button of a row equally wide. One whose package is not installed is
+        greyed out and cannot be chosen; its tooltip says why. Returns (widget, QButtonGroup); each button carries its key in the 'algo' property."""
+        box = QtWidgets.QWidget()
+        box.setStyleSheet(SEGMENT_STYLE)
+        row = QtWidgets.QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        grp = QtWidgets.QButtonGroup(box)   # exclusive: exactly one stays chosen
+        for i, (key, text, _short, pkg) in enumerate(choices):
+            ready = pkg is None or ros_package_installed(pkg)
+            b = nofocus(QtWidgets.QPushButton(text))
+            b.setCheckable(True)
+            b.setProperty('algo', key)
+            b.setObjectName('segFirst' if i == 0 else 'segLast' if i == len(choices) - 1 else 'segMid')
+            b.setToolTip('켜져 있는 동안에는 바꿀 수 없어요' if ready else
+                         f'준비 중: {pkg} 패키지가 아직 없어요. 빌드한 뒤 제어판을 다시 켜면 고를 수 있어요.')
+            b.setEnabled(ready)
+            grp.addButton(b, i)
+            row.addWidget(b, 1)
+        # all as wide as the widest name in bold (the chosen one is bold, or it is cut off):
+        # with the same stretch the row splits 1:1 whatever the names' lengths
+        bold = QtGui.QFont(grp.buttons()[0].font())
+        bold.setBold(True)
+        widest = max(QtGui.QFontMetrics(bold).horizontalAdvance(b.text()) for b in grp.buttons())
+        for b in grp.buttons():
+            b.setMinimumWidth(widest + 2 * 8 + 6)
+        grp.button(0).setChecked(True)   # MAGP's own, every time the panel starts
+        return box, grp
+
+    def loc_algo(self):
+        return self.loc_algo_grp.checkedButton().property('algo')
+
+    def drive_algo(self):
+        return self.drive_algo_grp.checkedButton().property('algo')
+
+    def algo_summary(self):
+        """The chosen pair as one short line, e.g. 'AMCL + MPPI'."""
+        short = {key: s for key, _text, s, _pkg in LOC_ALGOS + DRIVE_ALGOS}
+        return f'{short[self.loc_algo()]} + {short[self.drive_algo()]}'
+
+    def algo_changed(self, *_):
+        """Grey out the settings that the chosen programs do not have."""
+        pp = self.drive_algo() == 'pure_pursuit'
+        for w in self.pp_only_widgets:
+            w.setEnabled(pp)
+        self.search_drive_value()   # its speed box follows the check box
+        amcl = self.loc_algo() == 'amcl'
+        self.amcl_mode_label.setEnabled(amcl)
+        self.amcl_mode_cb.setEnabled(amcl)
+        # pure_pursuit's drift fix nudges AMCL; with Cartographer it is always off (start_proc):
+        # its small /initialpose corrections restarted Cartographer and made the sim worse
+        self.drift_cb.setEnabled(pp and amcl)
+        if not hasattr(self, 'drift_tip'):
+            self.drift_tip = self.drift_cb.toolTip()
+        self.drift_cb.setToolTip(self.drift_tip if amcl else '위치 추정 = Cartographer일 때는 항상 꺼져요')
+        self.event_label.setText(self.algo_summary())
+        self.update_limit_label()
 
     def _drive_row(self):
         """Keyboard and gamepad as small square buttons (blue while on), E-STOP beside them.
@@ -727,6 +924,7 @@ class Panel(QtWidgets.QWidget):
             self.wp_cb.setCurrentIndex(self.wp_cb.findData(cur_wp))
         else:
             self.map_changed()
+        self.update_limit_label()   # the route may have been saved again with the same name
 
     def map_changed(self):
         # pick the waypoint file made for this map, if any
@@ -744,7 +942,6 @@ class Panel(QtWidgets.QWidget):
         (ros2 param set); 'AMCL 가볍게' applies the next time 위치 추정 (AMCL) starts."""
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle('주행 설정')
-        lay = QtWidgets.QGridLayout(dlg)
         self.avoid_cb = QtWidgets.QCheckBox('장애물 우회', checked=True)
         self.avoid_cb.setToolTip('경로 위 장애물을 옆으로 비켜 가요. 끄면 AEB만 막아 줘요.')
         self.reverse_cb = QtWidgets.QCheckBox('벽에 박으면 후진', checked=True)
@@ -759,18 +956,42 @@ class Panel(QtWidgets.QWidget):
         self.drift_cb = QtWidgets.QCheckBox('주행 중 위치 보정 (drift fix)', checked=True)
         self.drift_cb.setToolTip('맵 일치도가 낮으면 근처를 스캔 매칭으로 찾아 AMCL을 바로잡아요.\n'
                                  '끄면 AMCL만 써요. 위치를 잃었을 때 다시 찾는 기능은 그대로예요.')
-        # speed limits of the driving code itself (on top of the route CSV's own speeds)
+        # car limits: what the car can do, applied on top of the route plan (the CSV speeds the
+        # waypoint editor computed with its own 경로 횡가속 / 경로 가속); the lower one wins
         # 2026-11-15 on the rubber floor: corners were limited by speed-up 26% of the time, the
         # steering cap only 2%; the VESC speed ramp (28000 ERPM/s) allows about 6 m/s^2
-        # both start at their maximum (user's choice, 2026-11-15): lower them in the box when needed
+        # both come from car_limits.yaml (차 한계, shared with pure_pursuit, the editor and the Mac
+        # panel) and are written back there when changed (car_limit_changed)
+        car = load_car_limits()
         self.accel_sb = QtWidgets.QDoubleSpinBox(minimum=2.0, maximum=7.0, singleStep=0.25,
-                                                 value=7.0, suffix=' m/s²')
-        self.accel_sb.setToolTip('가속 상한. 경로 파일 가속이 이보다 커도 여기서 잘려요 (기본 7.0 = 최대).\n'
-                                 '너무 높으면 출발할 때 바퀴가 헛돌아요.')
+                                                 suffix=' m/s²')
+        self.accel_sb.setValue(car['accel'])
+        self.accel_sb.setToolTip('차 가속 한계. 경로 가속(웨이포인트 편집기)이 이보다 커도 여기서 잘려요 (최대 7.0).\n'
+                                 '너무 높으면 출발할 때 바퀴가 헛돌아요.\n'
+                                 '바꾸면 차 한계 파일(car_limits.yaml)에 저장돼서 맥 제어판, 다음 주행에도 같은 값이에요.')
         self.alat_sb = QtWidgets.QDoubleSpinBox(minimum=2.0, maximum=12.0, singleStep=0.25,
-                                                value=12.0, suffix=' m/s²')
-        self.alat_sb.setToolTip('코너 상한 (조향으로 본 횡가속). 경로 파일 코너 속도가 이보다 빨라도\n'
-                                '여기서 잘려요 (기본 12.0 = 최대, 고무 바닥 기준). 너무 높으면 코너에서 바깥으로 밀려요.')
+                                                suffix=' m/s²')
+        self.alat_sb.setValue(car['steer_alat'])
+        self.alat_sb.setToolTip('차 코너 한계 (실제 조향으로 본 횡가속). 경로 횡가속(웨이포인트 편집기, 경로 모양으로\n'
+                                '계산)으로 정한 코너 속도가 이보다 빨라도 여기서 잘려요 (최대 12.0, 고무 바닥 기준).\n'
+                                f'풀악셀 구간에서는 이 값 대신 boost_steer_alat ({car["boost_steer_alat"]:g})이 걸려요.\n'
+                                '너무 높으면 코너에서 바깥으로 밀려요.\n'
+                                '바꾸면 차 한계 파일(car_limits.yaml)에 저장돼서 맥 제어판, 다음 주행에도 같은 값이에요.')
+        self.decel_sb = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=7.0, singleStep=0.25,
+                                                 suffix=' m/s²')
+        self.decel_sb.setValue(car['stop_decel'])
+        self.decel_sb.setToolTip('차 감속 한계 (stop_decel): 주행 중 속도를 줄일 때 (경로의 감속, 앞 공간, 복귀 표시 뒤).\n'
+                                 '경로 감속(웨이포인트 편집기)이 이보다 커도 여기서 잘려요.\n'
+                                 '너무 높으면 바퀴가 잠겨서 오히려 덜 서요. 직선 가감속 테스트로 재요.\n'
+                                 f'풀브레이크 구간에서는 이 값 대신 brake_decel ({car["brake_decel"]:g})이 걸려요.\n'
+                                 '바꾸면 차 한계 파일(car_limits.yaml)에 저장돼서 맥 제어판, 다음 주행에도 같은 값이에요.')
+        self.grip_sb = QtWidgets.QDoubleSpinBox(minimum=0.0, maximum=12.0, singleStep=0.25,
+                                                suffix=' m/s²', specialValueText='끔')
+        self.grip_sb.setValue(car['grip'])
+        self.grip_sb.setToolTip('바닥 그립 (마찰원, grip): 타이어가 버티는 가속도, 옆·앞뒤 합쳐서.\n'
+                                '경로 계획이 코너에서 이보다 큰 횡가속을 안 쓰고, 코너 안에서는 남은 그립만큼만\n'
+                                '가감속해요. 끔 = 마찰원 없이 계획. "바닥 그립 측정"이 재서 넣어줘요.\n'
+                                '경로 속도에 들어가는 값이라, 자율주행을 다시 켤 때 경로 속도를 다시 계산하며 반영돼요.')
         self.keep_cb = QtWidgets.QCheckBox('피할 때 속도 유지 (시험 중)', checked=False)
         self.keep_cb.setToolTip('빈 쪽으로 피할 때 1.2 m/s로 줄이지 않고 지금 속도를 유지해요.\n'
                                 '시뮬에서는 더 느렸어요 (장애물에 더 빨리 다가가서 더 세게 다시 줄임).')
@@ -790,50 +1011,214 @@ class Panel(QtWidgets.QWidget):
         self.amcl_mode_cb.setToolTip('AMCL 계산량. 아주 가볍게는 라이다 스캔 2번 / 4번에 1번만 AMCL에 넘겨요 (40 → 20 / 10 Hz).\n'
                                      '시뮬에서는 4번에 1번이 위치 정확도를 꽤 떨어뜨렸어요. CPU가 정말 모자랄 때만 쓰세요.\n'
                                      '자율주행과 AEB는 그대로 40 Hz를 써요. 위치 추정(AMCL)을 다시 켤 때 적용돼요.')
-        rows = [(self.avoid_cb, None), (self.reverse_cb, None),
-                (self.search_drive_cb, self.search_speed), (self.drift_cb, None),
-                (self.keep_cb, None), (self.gpu_cb, None), (QtWidgets.QLabel('AMCL'), self.amcl_mode_cb),
-                (QtWidgets.QLabel('가속 상한'), self.accel_sb),
-                (QtWidgets.QLabel('코너 상한 (횡가속)'), self.alat_sb)]
-        for r, (w, extra) in enumerate(rows):
-            lay.addWidget(w, r, 0, 1, 1 if extra else 2)
-            if extra:
-                lay.addWidget(extra, r, 1)
-        note = QtWidgets.QLabel('GPU는 자율주행을, AMCL 가볍게는 위치 추정을 다시 켤 때 적용돼요.\n'
-                                '나머지는 주행 중에도 바로 적용돼요.')
-        note.setStyleSheet('color: gray')
-        lay.addWidget(note, len(rows), 0, 1, 2)
+        self.amcl_mode_label = QtWidgets.QLabel('AMCL 계산량')
+        self.amcl_mode_label.setToolTip('위치 추정 = AMCL일 때만 써요')
+        accel_label = QtWidgets.QLabel('차 가속')
+        accel_label.setToolTip(self.accel_sb.toolTip())
+        alat_label = QtWidgets.QLabel('차 코너')
+        alat_label.setToolTip(self.alat_sb.toolTip())
+        decel_label = QtWidgets.QLabel('차 감속')
+        decel_label.setToolTip(self.decel_sb.toolTip())
+        grip_label = QtWidgets.QLabel('바닥 그립')
+        grip_label.setToolTip(self.grip_sb.toolTip())
+        self.limit_widgets = (decel_label, grip_label)   # placed in the settings popup
+        # options of pure_pursuit itself: greyed out while 주행 제어 = MPPI (algo_changed).
+        # search_speed follows search_drive_cb in search_drive_value
+        self.pp_only_widgets = [self.avoid_cb, self.keep_cb, self.search_drive_cb,
+                                accel_label, self.accel_sb, alat_label, self.alat_sb,
+                                decel_label, self.decel_sb]
+        for w in self.pp_only_widgets + [self.search_speed]:
+            w.setToolTip('[Pure Pursuit 전용]\n' + w.toolTip())
+        # MAGP's code or its IEEE 2027 replacement, at the top. Each is fixed while its program
+        # runs (refresh); a click then explains why (eventFilter)
+        self.loc_algo_box, self.loc_algo_grp = self._segmented(LOC_ALGOS)
+        self.drive_algo_box, self.drive_algo_grp = self._segmented(DRIVE_ALGOS)
+        # what actually holds the car back with the chosen route (update_limit_label)
+        self.limit_label = QtWidgets.QLabel('')
+        self.limit_label.setWordWrap(True)
+        self.limit_label.setTextFormat(QtCore.Qt.RichText)
+
+        def group(title):
+            box = QtWidgets.QGroupBox(title)
+            grid = QtWidgets.QGridLayout(box)
+            grid.setColumnStretch(1, 1)
+            return box, grid
+        # grouped by what they do; each choice of program sits on top of its own options
+        loc_box, lg = group('위치 추정')
+        lg.addWidget(self.loc_algo_box, 0, 0, 1, 2)
+        lg.addWidget(self.amcl_mode_label, 1, 0)
+        lg.addWidget(self.amcl_mode_cb, 1, 1)
+        lg.addWidget(self.drift_cb, 2, 0, 1, 2)
+        lg.addWidget(self.search_drive_cb, 3, 0)
+        lg.addWidget(self.search_speed, 3, 1)
+        lg.addWidget(self.gpu_cb, 4, 0, 1, 2)
+        drive_box, dg = group('주행 제어')
+        dg.addWidget(self.drive_algo_box, 0, 0, 1, 2)
+        dg.addWidget(self.avoid_cb, 1, 0, 1, 2)
+        dg.addWidget(self.keep_cb, 2, 0, 1, 2)
+        dg.addWidget(self.reverse_cb, 3, 0, 1, 2)
+        speed_box, sg = group('속도 한계')
+        speed_box.setToolTip('차 한계는 차가 낼 수 있는 값이에요 (car_limits.yaml, 맥 제어판도 같은 값).\n'
+                             '경로 계획값은 웨이포인트 편집기에서 정하고 경로와 함께 저장돼요.\n'
+                             '실제 주행은 둘 중 낮은 쪽을 따라요.\n'
+                             f'차 한계 파일: {car_limits_file()}\n'
+                             '여기 없는 값 (파일에서 고쳐요, 다시 켜면 적용): '
+                             + ', '.join(f'{n} {car[n]:g}' for n in ('stop_decel', 'boost_accel',
+                                                                      'brake_decel', 'boost_steer_alat')))
+        sg.addWidget(accel_label, 0, 0)
+        sg.addWidget(self.accel_sb, 0, 1)
+        sg.addWidget(alat_label, 0, 2)
+        sg.addWidget(self.alat_sb, 0, 3)
+        decel_label, grip_label = self.limit_widgets
+        sg.addWidget(decel_label, 1, 0)
+        sg.addWidget(self.decel_sb, 1, 1)
+        sg.addWidget(grip_label, 1, 2)
+        sg.addWidget(self.grip_sb, 1, 3)
+        sg.setColumnStretch(3, 1)
+        sg.addWidget(self.limit_label, 2, 0, 1, 4)
+        self.grip_btn = QtWidgets.QPushButton('바닥 그립 측정')
+        self.grip_btn.setToolTip('오늘 주행 기록(runs/)에서 이 바닥의 타이어 한계 횡가속을 구해서\n'
+                                 '차 코너 한계로 쓸 값을 추천해요. 조향을 더 꺾어도 더 안 도는 지점을 찾아요\n'
+                                 '(바퀴 속도 x IMU 회전 속도). 코너를 미끄러질 만큼 빠르게 돈 기록이 있어야 해요.')
+        self.grip_btn.clicked.connect(self.measure_grip)
+        sg.addWidget(self.grip_btn, 3, 0, 1, 2)
+        self.pp_only_widgets.append(self.grip_btn)
+        self.straight_btn = QtWidgets.QPushButton('직선 가감속 테스트')
+        self.straight_btn.setToolTip('차가 스스로 직선으로 목표 속도까지 가속한 뒤 제동해서 멈춰요 (녹화).\n'
+                                     '끝나면 라이다 기준으로 실제 가속/감속과 바퀴 미끄러짐을 분석해요.\n'
+                                     '드라이버만 켜고 자율주행은 끈 채로, 앞에 벽이 있는 긴 직선에서.')
+        self.straight_btn.clicked.connect(self.straight_test)
+        sg.addWidget(self.straight_btn, 3, 2, 1, 2)
+        lay = QtWidgets.QVBoxLayout(dlg)
+        for box in (loc_box, drive_box, speed_box):
+            lay.addWidget(box)
+        # spare height (the table is shorter with MPPI) below the groups, not inside them
+        lay.addStretch(1)
         close = QtWidgets.QPushButton('닫기')
         close.clicked.connect(dlg.hide)
-        lay.addWidget(close, len(rows) + 1, 1)
+        lay.addWidget(close, 0, QtCore.Qt.AlignRight)
         for cb, name in ((self.avoid_cb, 'avoid_enabled'), (self.reverse_cb, 'reverse_enabled'),
                          (self.drift_cb, 'drift_fix_enabled'), (self.keep_cb, 'escape_keep_speed')):
             cb.toggled.connect(lambda on, n=name, c=cb: self.set_pp_param(n, 'true' if on else 'false',
                                                                           c.text()))
         self.accel_sb.valueChanged.connect(
-            lambda v: self.set_pp_param('accel', f'{v:.2f}', '가속 상한'))
+            lambda v: self.car_limit_changed('accel', v, '차 가속 한계'))
         self.alat_sb.valueChanged.connect(
-            lambda v: self.set_pp_param('steer_alat', f'{v:.2f}', '코너 상한'))
+            lambda v: self.car_limit_changed('steer_alat', v, '차 코너 한계'))
+        self.decel_sb.valueChanged.connect(
+            lambda v: self.car_limit_changed('stop_decel', v, '차 감속 한계'))
+        self.grip_sb.valueChanged.connect(self.grip_changed)
         self.search_drive_cb.toggled.connect(self.apply_search_drive)
         self.search_speed.valueChanged.connect(self.apply_search_drive)
         self.amcl_mode_cb.currentIndexChanged.connect(lambda _: self.event_label.setText(
             f'AMCL {self.amcl_mode_cb.currentText().split(" (")[0]}: 위치 추정을 다시 켜면 적용돼요'))
         return dlg
 
+    def car_limit_changed(self, name, value, label):
+        """A 차 한계 box changed: into car_limits.yaml (the Mac panel, the editor and the next run
+        use it too) and, while it drives, into the running autonomy."""
+        if not save_car_limit(name, value):
+            self.event_label.setText(f'{label}: 차 한계 파일에 저장하지 못했어요 ({car_limits_file()})')
+            return self.set_pp_param(name, f'{value:.2f}', label)
+        self.event_label.setText(f'{label} {value:.2f}: 차 한계 파일에 저장')
+        self.set_pp_param(name, f'{value:.2f}', label)
+
+    def grip_changed(self, value):
+        """바닥 그립 box: into car_limits.yaml. Only the route plan uses it (pure_pursuit plans
+        the route again with it when it starts), so not in the running autonomy."""
+        ok = save_car_limit('grip', value)
+        self.event_label.setText(
+            (f'바닥 그립 {value:.2f}' if value else '바닥 그립(마찰원) 끔')
+            + (': 차 한계 파일에 저장 — 자율주행을 다시 켜면 경로 속도에 반영돼요' if ok
+               else f': 차 한계 파일에 저장하지 못했어요 ({car_limits_file()})'))
+
     def match_device(self):
         return 'cuda' if self.gpu_cb.isChecked() else 'cpu'
 
+    def measure_grip(self):
+        """바닥 그립 측정: the floor's tyre limit from today's run records (the latest day with
+        records if none today), offered as the car corner limit. Also caps boost_steer_alat
+        (the corner limit in full-throttle zones) at the same value: it overrides steer_alat
+        there and was set for the rubber race floor. And sets grip, the route plan's friction
+        circle (path_tools), to it: pure_pursuit plans routes with it when it starts."""
+        try:
+            from waypoint_nav import grip
+        except ImportError:
+            return self.warn('waypoint_nav에 grip 모듈이 없어요. colcon build --packages-select waypoint_nav 후 다시 해 보세요.')
+        runs = os.path.join(WS, 'runs')
+        paths = grip.todays_runs(runs)
+        day_note = '오늘'
+        if not paths:
+            days = sorted({os.path.basename(p)[:8] for p in glob.glob(os.path.join(runs, '2*_*.csv'))})
+            if not days:
+                return self.warn('주행 기록(runs/)이 없어요. 먼저 달려 보세요.')
+            paths = grip.todays_runs(runs, days[-1])
+            day_note = f'{days[-1][:4]}-{days[-1][4:6]}-{days[-1][6:]}'
+        res = grip.estimate(grip.read_runs(paths))
+        car = load_car_limits()
+        head = f'{day_note} 주행 기록 {len(paths)}개로 계산했어요.\n\n{res["why"]}'
+        if res['suggest'] is None:
+            return QtWidgets.QMessageBox.information(self, '바닥 그립 측정', head)
+        new = res['suggest']
+        boost = car['boost_steer_alat']
+        q = (f'{head}\n\n바닥 그립 약 {res["grip"]:.1f} m/s² (여유 10%를 두면 {new:.2f}).\n\n'
+             f'차 코너 한계: {car["steer_alat"]:.2f} → {new:.2f}')
+        if boost > new:
+            q += f'\n풀악셀 구간 코너 한계 (boost_steer_alat): {boost:.2f} → {new:.2f}'
+        q += f'\n속도 계획 마찰원 (grip): {car["grip"]:g} → {new:.2f}' + (' (지금 꺼짐)' if not car['grip'] else '')
+        over = self.over_grip(new)
+        if over:
+            q += '\n\n타이어는 앞뒤로도 그립 이상은 못 버텨서, 가감속 한계도 그립에 맞춰요:'
+            q += ''.join(f'\n{label}: {old:.2f} → {new:.2f}' for _, label, old in over)
+        q += ('\n\n바꿀까요? 차 한계 파일(car_limits.yaml)에 저장돼요.\n'
+              '마찰원은 자율주행을 다시 켤 때 경로 속도를 다시 계산하며 반영돼요:\n'
+              '경로 횡가속이 이보다 커도 잘리고, 코너 안에서는 남은 그립만큼만 가감속해요.')
+        ans = QtWidgets.QMessageBox.question(self, '바닥 그립 측정', q)
+        if ans != QtWidgets.QMessageBox.Yes:
+            return
+        self.alat_sb.setValue(new)              # saves and, while driving, applies (car_limit_changed)
+        if boost > new:
+            self.car_limit_changed('boost_steer_alat', new, '풀악셀 구간 코너 한계')
+        self.grip_sb.setValue(new)              # the route plan's friction circle (grip_changed)
+        self.cap_to_grip(new, over)
+        self.event_label.setText(f'바닥 그립 {res["grip"]:.1f} m/s²: 차 코너 한계·바닥 그립 {new:.2f}로 저장'
+                                 + (' (가감속 한계도 그립에 맞춤)' if over else '')
+                                 + ' — 자율주행을 다시 켜면 경로 속도에 반영돼요')
+
+    # the car's speed-up / slow-down limits: none may be above the floor grip (friction circle:
+    # the tyres hold the same total whichever way the car is pushed)
+    GRIP_CAPPED = (('accel', '차 가속 한계'), ('stop_decel', '차 감속 한계'),
+                   ('boost_accel', '풀악셀 구간 가속 (boost_accel)'),
+                   ('brake_decel', '풀브레이크 구간 감속 (brake_decel)'))
+
+    def over_grip(self, grip):
+        """[(name, label, value)] of the car limits above this grip (none when grip is 0 = off)."""
+        if grip <= 0:
+            return []
+        car = load_car_limits()
+        car['accel'], car['stop_decel'] = self.accel_sb.value(), self.decel_sb.value()
+        return [(n, label, car[n]) for n, label in self.GRIP_CAPPED if car[n] > grip + 1e-9]
+
+    def cap_to_grip(self, grip, over):
+        """Lower the limits over_grip found to the grip (the boxes save and apply themselves)."""
+        for name, label, _ in over:
+            box = {'accel': self.accel_sb, 'stop_decel': self.decel_sb}.get(name)
+            if box is not None:
+                box.setValue(grip)
+            else:
+                self.car_limit_changed(name, grip, label)
+
     def set_pp_param(self, name, value, label):
         """Hand one changed option to the running autonomy (ros2 param set, in the background)."""
-        if not self.procs['pp'].running():
-            return
+        if not self.procs['pp'].running() or self.drive_algo() != 'pure_pursuit':
+            return   # the choice is fixed while autonomy runs, so this is what is running
         subprocess.Popen(['ros2', 'param', 'set', '/pure_pursuit', name, value],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.event_label.setText(f'{label}: {"켬" if value == "true" else "끔" if value == "false" else value}')
 
     def search_drive_value(self):
         """pure_pursuit search_drive_speed from the panel: 0 = stand still while relocalizing."""
-        self.search_speed.setEnabled(self.search_drive_cb.isChecked())
+        self.search_speed.setEnabled(self.search_drive_cb.isEnabled() and self.search_drive_cb.isChecked())
         return self.search_speed.value() if self.search_drive_cb.isChecked() else 0.0
 
     def apply_search_drive(self, *_):
@@ -849,6 +1234,9 @@ class Panel(QtWidgets.QWidget):
         if pr.running():
             if key == 'pp':
                 self.ros.pp('estop')
+            if key == 'slam':           # its recording ends with it
+                self.bag_more = False
+                self.procs['bag'].stop()
             pr.stop()
             return
         if key == 'slam' and self.procs['localize'].running():
@@ -881,17 +1269,35 @@ class Panel(QtWidgets.QWidget):
                    f'-p avoid_enabled:={str(self.avoid_cb.isChecked()).lower()} '
                    f'-p reverse_enabled:={str(self.reverse_cb.isChecked()).lower()} '
                    f'-p search_drive_speed:={self.search_drive_value():.2f} '
-                   f'-p drift_fix_enabled:={str(self.drift_cb.isChecked()).lower()} '
+                   f'-p drift_fix_enabled:={str(self.drift_cb.isChecked() and self.loc_algo() == "amcl").lower()} '
                    f'-p match_device:={self.match_device()} '
                    f'-p accel:={self.accel_sb.value():.2f} -p steer_alat:={self.alat_sb.value():.2f} '
+                   f'-p stop_decel:={self.decel_sb.value():.2f} '
                    f'-p escape_keep_speed:={str(self.keep_cb.isChecked()).lower()}'),
         }
+        # IEEE 2027 replacements (the combo boxes only offer them once their package is installed)
+        if self.loc_algo() == 'aslam':
+            # Cartographer needs <map>.carto.yaml (its .pbstream + where it sits on this map)
+            carto = os.path.join(MAPS, 'carto', os.path.basename(self.selected_map()))
+            if key == 'localize' and not os.path.exists(carto):
+                return self.warn(f'이 맵의 Cartographer 맵(maps/carto/{os.path.basename(carto)})이 '
+                                 '없어요.\nSLAM으로 맵을 만들고 저장하면 같이 만들어져요 '
+                                 '(Carto 탭, 주행 시간만큼 걸려요).')
+            cmds['localize'] = f'ros2 launch ieee_aslam active_slam_launch.py map:={self.selected_map()}'
+        if self.drive_algo() == 'mppi':
+            cmds['pp'] = ('ros2 run ieee_mppi mppi_controller --ros-args '
+                          f'-p waypoint_file:={self.wp_cb.currentData()} '
+                          f'-p map_yaml:={self.selected_map()} '
+                          f'-p max_speed:={self.vmax.value():.2f} -p device:=cuda')
         if key == 'localize':
             self.loc_map = self.selected_map()
         if key == 'pp':
             self.pp_setup = (self.selected_map(), self.wp_cb.currentData())
         pr.start(cmds[key])
         self.tabs.setCurrentWidget(pr.log)
+        if key == 'slam' and self.carto_ok:
+            self.bag_session, self.bag_segs = None, []
+            self.bag_start()
         if key == 'rviz':
             self.place_rviz()
 
@@ -929,6 +1335,218 @@ class Panel(QtWidgets.QWidget):
         self.procs['tool'].start(f'{WS}/save_map.sh {name}')
         self.tabs.setCurrentWidget(self.procs['tool'].log)
         QtCore.QTimer.singleShot(8000, self.reload_lists)
+        # Cartographer map from the same drive: close the recording so far, build from all its
+        # segments once save_map.sh is done (bag_tick), and keep recording in a new segment
+        if self.procs['bag'].running() and self.bag_segs:
+            self.carto_pending = (name, list(self.bag_segs))
+            self.bag_more = True
+            self.procs['bag'].stop()
+
+    def bag_start(self):
+        """Record the SLAM drive into a new segment of this run's folder."""
+        if self.bag_session is None:
+            kind = f'carto_{self.carto_rec_map}' if self.carto_rec_map else 'slam'
+            self.bag_session = os.path.join(BAGS, time.strftime(f'{kind}_%m%d_%H%M%S'))
+        os.makedirs(self.bag_session, exist_ok=True)
+        seg = os.path.join(self.bag_session, f'seg_{len(self.bag_segs) + 1:02d}')
+        self.bag_segs.append(seg)
+        self.procs['bag'].start(f'ros2 bag record -o {seg} {BAG_TOPICS}')
+
+    def carto_from_map(self):
+        """Cartographer map for the selected map without the car (virtual drive on its route)."""
+        m = self.selected_map()
+        if not m:
+            return self.warn('맵을 고르세요.')
+        name = map_label(m)
+        route = self.wp_cb.currentData()
+        if waypoint_problem(name, route):           # the chosen route is not this map's: newest one
+            routes = sorted(glob.glob(f'{WPS}/{glob.escape(name)}_*.csv'), key=os.path.getmtime)
+            route = next((r for r in reversed(routes) if not waypoint_problem(name, r)), None)
+        if not route:
+            return self.warn(f'{name} 맵의 웨이포인트가 없어요. 가상의 차가 따라갈 경로가 필요해요.\n'
+                             '"웨이포인트 편집"으로 먼저 만드세요.')
+        if self.procs['carto'].running():
+            return self.warn('Cartographer 맵을 만드는 중이에요. 끝난 뒤에 다시 누르세요.')
+        if os.path.exists(os.path.join(MAPS, 'carto', name + '.yaml')) and QtWidgets.QMessageBox.question(
+                self, 'Cartographer 맵', f'{name}의 Cartographer 맵이 이미 있어요. 다시 만들까요?'
+        ) != QtWidgets.QMessageBox.Yes:
+            return
+        self.procs['carto'].start(f'ros2 run ieee_aslam carto_from_map.sh {name} {route}')
+        self.tabs.setCurrentWidget(self.procs['carto'].log)
+        self.event_label.setText(f'Cartographer 맵 만드는 중: {name}, {os.path.basename(route)} (맵 그림으로)')
+
+    def toggle_carto_rec(self):
+        """Record a drive on a map made earlier (위치 추정 on), then build its Cartographer map."""
+        if self.carto_rec_map:
+            name, self.carto_rec_map = self.carto_rec_map, None
+            if self.bag_segs:
+                self.carto_pending = (name, list(self.bag_segs))
+            self.bag_more = False
+            self.procs['bag'].stop()
+            self.event_label.setText(f'녹화 끝: {name}의 Cartographer 맵을 만들어요 (Carto 탭)')
+            return self.refresh()
+        if self.procs['slam'].running():
+            return self.warn('SLAM 중에는 "맵 저장"이 Cartographer 맵까지 만들어요.')
+        if not self.procs['localize'].running() or not self.loc_map:
+            return self.warn('위치 추정을 먼저 켜세요. 그 맵의 Cartographer 맵을 만들어요.')
+        if self.procs['bag'].running():
+            return self.warn('녹화가 아직 끝나는 중이에요. 잠시 뒤에 다시 누르세요.')
+        self.carto_rec_map = map_label(self.loc_map)
+        self.bag_session, self.bag_segs = None, []
+        self.bag_start()
+        self.event_label.setText(f'녹화 중: {self.carto_rec_map} 트랙을 천천히 1~2바퀴 돈 뒤 다시 누르세요')
+        self.refresh()
+
+    def bag_tick(self):
+        """Called from refresh: follow the recording and start a waiting Cartographer build."""
+        bag, carto = self.procs['bag'], self.procs['carto']
+        if self.carto_rec_map and not self.procs['bringup'].running():
+            self.toggle_carto_rec()    # the sensors are off: end the recording and build
+        self.straight_tick()
+        if (bag.running() and not bag.stopping and not self.carto_rec_map and not self.straight_stage
+                and not self.procs['slam'].running()):
+            bag.stop()                 # SLAM ended some other way
+        if not bag.running() and self.bag_more and self.procs['slam'].running():
+            self.bag_more = False
+            self.bag_start()
+        if self.carto_pending is None or self.procs['tool'].running():
+            return
+        if carto.running():            # an older build: the new one has every segment
+            if not carto.stopping:
+                carto.stop()
+            return
+        name, segs = self.carto_pending
+        self.carto_pending = None
+        if not os.path.exists(f'{MAPS}/{name}.yaml'):
+            self.event_label.setText(f'{name} 맵 저장이 안 돼서 Cartographer 맵은 건너뛰었어요')
+            return
+        # carto_from_bag.sh waits for the segment just stopped to close
+        carto.start(f'ros2 run ieee_aslam carto_from_bag.sh {name} ' + ' '.join(segs))
+        self.event_label.setText(f'Cartographer 맵 만드는 중: {name} (Carto 탭, 주행 시간만큼 걸려요)')
+
+    def straight_test(self):
+        """직선 가감속 테스트: record, let straight_test drive straight ahead (speed up, brake,
+        stop), then analyse the recording with accel_test (both in the 직선 tab)."""
+        if self.remote:
+            return self.warn('맥 제어판이 차를 잡고 있어요. 먼저 넘겨받으세요.')
+        if self.straight_stage:
+            return self.warn('직선 테스트가 아직 진행 중이에요 (직선 탭).')
+        if self.estop:
+            return self.warn('긴급 정지를 먼저 해제하세요.')
+        if not self.procs['bringup'].running():
+            return self.warn('드라이버를 먼저 켜세요.')
+        if self.procs['pp'].running():
+            return self.warn('자율주행을 먼저 끄세요. 둘 다 /drive로 차를 움직여요.')
+        if self.procs['slam'].running() or self.procs['bag'].running():
+            return self.warn('다른 녹화(SLAM, Carto 녹화)가 진행 중이에요. 끝난 뒤에 하세요.')
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle('직선 가감속 테스트')
+        form = QtWidgets.QFormLayout(dlg)
+        speed = QtWidgets.QDoubleSpinBox()
+        speed.setRange(1.0, 6.0)
+        speed.setSingleStep(0.5)
+        speed.setValue(3.0)
+        speed.setSuffix(' m/s')
+        brake = QtWidgets.QComboBox()
+        brake.addItem('최대 제동 (속도 0 명령, 정지/AEB와 같음)', 0.0)
+        for d in (3.0, 4.0, 5.0, 6.0):
+            brake.addItem(f'{d:.0f} m/s² 로 감속 명령 (경로 제동처럼)', d)
+        form.addRow('목표 속도', speed)
+        form.addRow('제동', brake)
+        note = QtWidgets.QLabel(
+            '차가 지금 보는 방향으로 똑바로 출발해요 (2초 카운트다운).\n'
+            '· 앞에 벽이나 박스가 있는 긴 직선, 차 폭 양옆 여유 확인\n'
+            '· 앞 공간이 모자라면 목표 속도를 알아서 낮추고, 벽 1 m 앞까지 멈출 여유를 둬요\n'
+            '· 차 앞이나 옆에 사람이 같이 걸으면 분석이 틀려져요\n'
+            '· 멈추려면: 긴급 정지, 또는 조이스틱을 켜 두고 RB (자율 명령보다 우선)')
+        note.setWordWrap(True)
+        form.addRow(note)
+        buttons = QtWidgets.QDialogButtonBox()
+        buttons.addButton('출발', QtWidgets.QDialogButtonBox.AcceptRole)
+        buttons.addButton('취소', QtWidgets.QDialogButtonBox.RejectRole)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        if self.manual:
+            self.toggle_manual()   # manual mode holds /teleop (priority 100) at speed 0
+        self.straight_bag = os.path.join(BAGS, time.strftime('accel_%m%d_%H%M%S'))
+        os.makedirs(BAGS, exist_ok=True)
+        self.straight_stage = 'record'
+        self.procs['bag'].start(f'ros2 bag record -o {self.straight_bag} {BAG_TOPICS} /straight_test/phase')
+        cmd = ('ros2 run waypoint_nav straight_test --ros-args '
+               f'-p target_speed:={speed.value():.2f} -p brake_decel:={brake.currentData():.1f}')
+        pr = self.procs['straight']
+        self.tabs.setCurrentWidget(pr.log)
+        self.event_label.setText(f'직선 테스트: 녹화 시작, 곧 출발 (목표 {speed.value():.1f} m/s)')
+
+        def go():   # once the recording runs
+            if self.straight_stage != 'record':
+                return
+            if self.estop or not self.procs['bag'].running():
+                self.straight_stage = 'drive'          # never drove: just end the recording
+                return self.refresh()
+            self.straight_stage = 'drive'
+            pr.start(cmd)
+        QtCore.QTimer.singleShot(1500, go)
+
+    def straight_tick(self):
+        """Called from refresh: end the recording once the drive is over, then analyse it."""
+        stage, pr, bag = self.straight_stage, self.procs['straight'], self.procs['bag']
+        if stage == 'drive' and not pr.running():
+            self.straight_stage = 'closing'
+            if bag.running():
+                QtCore.QTimer.singleShot(1000, bag.stop)   # the stop itself on the recording too
+            else:
+                self.refresh()
+        elif stage == 'closing' and not bag.running():
+            if not os.path.exists(os.path.join(self.straight_bag, 'metadata.yaml')):
+                self.straight_stage = None
+                self.event_label.setText('직선 테스트: 녹화가 안 됐어요 (녹화 로그 확인)')
+                return
+            self.straight_stage = 'analyse'
+            self.event_label.setText('직선 테스트: 분석 중 (직선 탭, 1분쯤)')
+            pr.start(f'ros2 run waypoint_nav accel_test {self.straight_bag}')
+        elif stage == 'analyse' and not pr.running():
+            self.straight_stage = None
+            self.event_label.setText(f'직선 테스트 끝: 결과는 직선 탭, 그래프는 '
+                                     f'bags/{os.path.basename(self.straight_bag)}/accel_test.png')
+            QtCore.QTimer.singleShot(0, self.offer_straight_result)
+
+    def offer_straight_result(self):
+        """After a 직선 가감속 테스트: offer what it measured as the car's accel / decel limits."""
+        try:
+            with open(os.path.join(self.straight_bag, 'accel_test.json')) as f:
+                summary = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return
+        boxes = (('accel', '차 가속 한계', self.accel_sb), ('brake', '차 감속 한계', self.decel_sb))
+        offers, lines = [], []
+        for kind, label, sb in boxes:
+            x = summary.get(kind) or {}
+            if x.get('suggest') is None:
+                lines.append(f'{label}: 바퀴가 안 미끄러진 이벤트가 없어서 추천 없음 '
+                             f'({x.get("n", 0)}개 중 {x.get("n_slip", 0)}개 미끄러짐)')
+                continue
+            new = min(max(float(x['suggest']), sb.minimum()), sb.maximum())
+            grip = self.grip_sb.value()
+            capped = 0 < grip < new
+            new = grip if capped else new
+            lines.append(f'{label}: 측정 {x["rate"]:.1f} m/s² → 추천 {new:.2f} (지금 {sb.value():.2f})'
+                         + (f', {x["slip_rate"]:.1f}부터 미끄러짐' if x.get('slip_rate') else '')
+                         + (f'\n   (바닥 그립 {grip:.2f}에 맞춤: 마찰원 안에서는 그 이상 못 써요)' if capped else ''))
+            if abs(new - sb.value()) > 1e-6:
+                offers.append((sb, new))
+        text = '직선 가감속 테스트 결과 (라이다 기준, 여유 10%):\n\n' + '\n'.join(lines)
+        if not offers:
+            return QtWidgets.QMessageBox.information(self, '직선 가감속 테스트', text)
+        if QtWidgets.QMessageBox.question(
+                self, '직선 가감속 테스트', text + '\n\n추천값을 주행 설정에 적용할까요? '
+                '(차 한계 파일에 저장, 주행 중이면 바로 적용)') != QtWidgets.QMessageBox.Yes:
+            return
+        for sb, new in offers:
+            sb.setValue(new)        # saves and applies (car_limit_changed)
 
     def edit_waypoints(self):
         if not self.selected_map():
@@ -948,7 +1566,8 @@ class Panel(QtWidgets.QWidget):
         if self.procs['pp'].running() and self.pp_setup[0] == m:
             return self.warn(f'자율주행이 {name} 맵으로 켜져 있어요. 자율주행을 끄고 지우세요.')
         mine, wps = map_files(m)
-        exts = ' '.join(os.path.basename(p)[len(name):] for p in mine)
+        exts = ' '.join(('carto' if os.path.dirname(p).endswith('/carto') else '')
+                        + os.path.basename(p)[len(name):] for p in mine)
         if QtWidgets.QMessageBox.question(
                 self, '맵 삭제', f'{name} 맵을 지울까요?\n맵: {exts}\n'
                 f'웨이포인트: {", ".join(os.path.basename(p) for p in wps) or "없음"}\n'
@@ -958,7 +1577,10 @@ class Panel(QtWidgets.QWidget):
         dest = os.path.join(MAPS, '휴지통', f'{time.strftime("%m%d_%H%M%S")}_{name}')
         os.makedirs(dest, exist_ok=True)
         for p in mine + wps:
-            shutil.move(p, os.path.join(dest, os.path.basename(p)))
+            # carto/<name>.yaml keeps its folder: the map's own <name>.yaml has the same name
+            sub = 'carto' if os.path.dirname(p) == os.path.join(MAPS, 'carto') else ''
+            os.makedirs(os.path.join(dest, sub), exist_ok=True)
+            shutil.move(p, os.path.join(dest, sub, os.path.basename(p)))
         self.procs['tool'].log.appendPlainText(f'[맵 삭제] {name} → {dest}\n')
         self.reload_lists()
 
@@ -1032,6 +1654,9 @@ class Panel(QtWidgets.QWidget):
         self.estop = not self.estop
         if self.estop:
             self.ros.pp('estop')
+            if self.straight_stage in ('record', 'drive'):
+                self.straight_stage = 'drive'      # the recording ends once it has stopped
+                self.procs['straight'].stop()
             self.target = self.speed = 0.0
             self.stop_joy()   # LB would otherwise still reach /teleop alongside the zeros
         if self.remote:
@@ -1097,6 +1722,18 @@ class Panel(QtWidgets.QWidget):
 
     # ---------- keyboard (manual mode) ----------
     def eventFilter(self, obj, ev):
+        # a click on a 위치 추정 / 주행 제어 box locked by its running program (refresh). Disabled
+        # widgets get no clicks, but the application filter still sees them
+        if ev.type() == QtCore.QEvent.MouseButtonPress and not self.remote:
+            box = obj.parentWidget() if isinstance(obj, QtWidgets.QPushButton) else None
+            locked = box is not None and not box.isEnabled()
+        else:
+            locked = False
+        if locked and box in (self.loc_algo_box, self.drive_algo_box):
+            text = ('위치 추정이 켜져 있어요. 바꾸려면 먼저 끄세요.' if box is self.loc_algo_box
+                    else '자율주행이 켜져 있어요. 주행 제어를 바꾸려면 먼저 자율주행을 끄세요.')
+            QtCore.QTimer.singleShot(0, lambda: self.warn(text))   # not inside the event delivery
+            return True
         if ev.type() == QtCore.QEvent.KeyPress and self.manual and self.isActiveWindow():
             if isinstance(QtWidgets.QApplication.focusWidget(),
                           (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox)):
@@ -1143,6 +1780,8 @@ class Panel(QtWidgets.QWidget):
 
     def hand_over(self):
         """Tell the server which programs are running so the Mac can turn them off."""
+        if self.straight_stage in ('record', 'drive'):
+            self.procs['straight'].stop()      # a test drive is not handed over
         procs = {k: p.pgid() for k, p in self.procs.items() if p.pgid() is not None}
         out = {k: self.procs[k].out for k in procs if self.procs[k].adopted and self.procs[k].out}
         for k, (pgid, path) in self.passthrough.items():
@@ -1167,6 +1806,11 @@ class Panel(QtWidgets.QWidget):
         if not h:
             return
         outs = h.get('out') or {}
+        # panel_server.py starts only MAGP's AMCL and pure pursuit (no IEEE choice there yet)
+        if 'localize' in (h.get('procs') or {}):
+            self.loc_algo_grp.button(0).setChecked(True)
+        if 'pp' in (h.get('procs') or {}):
+            self.drive_algo_grp.button(0).setChecked(True)
         for k, pgid in (h.get('procs') or {}).items():
             if k in self.procs:
                 self.procs[k].adopt(int(pgid), outs.get(k))
@@ -1264,6 +1908,9 @@ class Panel(QtWidgets.QWidget):
         self.pp_btn.setText('자율주행 끄기' if pp_on else '자율주행 준비')
         self.go_btn.setEnabled(pp_on and not self.estop)
         self.stop_btn.setEnabled(pp_on)
+        # the running program keeps the choice it was started with
+        self.loc_algo_box.setEnabled(not self.procs['localize'].running())
+        self.drive_algo_box.setEnabled(not pp_on)
         self.manual_btn.setStyleSheet('background:#1565c0' if self.manual else '')
         # blue while on; amber while on but the pad sends nothing
         joy_on = self.procs['joy'].running()
@@ -1273,6 +1920,11 @@ class Panel(QtWidgets.QWidget):
         self.estop_btn.setStyleSheet(
             ('background:#555;' if self.estop else 'background:#c62828;')
             + ' color:white; font-weight:bold')
+        if getattr(self, 'carto_rec_btn', None) is not None:
+            rec = self.carto_rec_map is not None
+            self.carto_rec_btn.setText('녹화 끝 → Carto 맵 만들기' if rec else 'Carto 맵: 주행 녹화')
+            self.carto_rec_btn.setStyleSheet('background:#f9a825' if rec else '')   # not E-STOP red
+        self.bag_tick()
 
     def closeEvent(self, ev):
         if self.remote:   # the Mac panel owns the programs and the car now

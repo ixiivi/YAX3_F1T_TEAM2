@@ -5,15 +5,24 @@ import numpy as np
 from scipy.interpolate import CubicSpline, splev, splprep
 from scipy.optimize import lsq_linear
 
+from waypoint_nav.car_limits import PLAN_SHARE, load_car_limits
+
 SPACING = 0.10      # m between output waypoints
 HANDLE_EVERY = 10   # saved waypoints per editable point when a path is reopened (about 1 m)
 HANDLE_TOLERANCE = 0.02  # m: a reopened path may differ from the saved one by this much
 BOOST, BRAKE = 'boost', 'brake'   # full-throttle / full-brake marks and the zones they make
 RESUME = 'resume'                 # mark: back to the track speed after a full-throttle zone
-# the car's rates in those zones: pure_pursuit's defaults and the editor's plan, kept in one place
-BOOST_ACCEL = 6.0   # [m/s^2] full throttle (tyres may spin a little; measured later)
-BRAKE_DECEL = 4.0   # [m/s^2] full brake
-STOP_DECEL = 3.0    # [m/s^2] plain slow-down (pure_pursuit stop_decel)
+# the car's rates the editor plans with, from the car limits file (car_limits.yaml, read once when
+# a program starts): the same values pure_pursuit drives with
+_CAR = load_car_limits()
+BOOST_ACCEL = _CAR['boost_accel']   # [m/s^2] full throttle
+BRAKE_DECEL = _CAR['brake_decel']   # [m/s^2] full brake
+STOP_DECEL = _CAR['stop_decel']     # [m/s^2] plain slow-down, e.g. after a back-to-track mark
+GRIP = _CAR['grip']                 # [m/s^2] floor grip (friction circle), 0 = off
+# the route plan's speed-up / slow-down: PLAN_SHARE (car_limits) of the car's own limits
+# (accel, stop_decel), so what the 직선 가감속 테스트 measured reaches every route, with room
+# left for the car to catch up after a late brake or a tracking error. Since 2026-12-29:
+# before, each route kept its own (경로 가속 / 경로 감속, set by hand in the editor)
 
 
 def smooth_path(pts, closed):
@@ -215,13 +224,33 @@ def curvature(xy, closed):
     return k
 
 
-def speed_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake=None):
+def grip_left(v, k, grip):
+    """Share of the accel / brake still free at speed v on curvature k when the tyres hold
+    `grip` in all directions together (friction circle): sqrt(1 - (v^2 k / grip)^2). 1 with no
+    grip given (grip <= 0: the circle is off)."""
+    if grip <= 0.0:
+        return 1.0
+    used = v * v * k / grip
+    return float(np.sqrt(max(0.0, 1.0 - used * used)))
+
+
+def speed_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake=None, grip=None):
     """Curvature-limited speed, then forward/backward passes for accel/brake limits.
 
     a_lon is the speed-up (how soon the car gets going out of a corner), a_brake the slow-down
     before one (defaults to a_lon). Keep a_brake at or below pure_pursuit's stop_decel, or the
-    car cannot slow down as fast as the CSV assumes and reaches corners too fast."""
+    car cannot slow down as fast as the CSV assumes and reaches corners too fast.
+
+    grip (default GRIP, the car limits file's floor grip; 0 = off): the tyres hold that much in
+    all directions together. Nothing then asks for more than grip (a_lat, a_lon and a_brake
+    above it are cut), and a step speeds up or slows down only with what the corner leaves free
+    (grip_left), so the braking for a corner ends before it instead of going on into it at the
+    full rate. 2026-12-22, map 1222: the floor held 5.1, the plan asked for 8 sideways plus
+    braking in the corner, and the car slid wide."""
     a_brake = a_lon if a_brake is None else a_brake
+    grip = GRIP if grip is None else grip
+    if grip > 0.0:      # no direction holds more than the floor: a circle, not an ellipse
+        a_lat, a_lon, a_brake = min(a_lat, grip), min(a_lon, grip), min(a_brake, grip)
     k = curvature(xy, closed)
     with np.errstate(divide='ignore'):
         v = np.minimum(vmax, np.sqrt(a_lat / np.maximum(k, 1e-6)))
@@ -233,15 +262,32 @@ def speed_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake=None):
     for _ in range(passes):
         for i in range(1, len(v) if not closed else len(v) + 1):
             j, p = i % len(v), (i - 1) % len(v)
-            v[j] = min(v[j], np.sqrt(v[p] ** 2 + 2 * a_lon * ds[p]))
+            v[j] = min(v[j], _step(v[p], max(k[p], k[j]), a_lon, ds[p], grip))
         for i in range(len(v) - 2, -1 if not closed else -2, -1):
             j, n = i % len(v), (i + 1) % len(v)
-            v[j] = min(v[j], np.sqrt(v[n] ** 2 + 2 * a_brake * ds[j]))
+            v[j] = min(v[j], _step(v[n], max(k[j], k[n]), a_brake, ds[j], grip))
     return np.maximum(v, vmin)
 
 
+def _step(v0, k, a_max, ds, grip):
+    """Speed after ds from v0 speeding up (or, in the backward pass, slowing down) at a_max on
+    curvature k (the sharper end of the step), with only the grip left there. The grip left is
+    taken at the faster end too, which is unknown until the step is made: the lower of the two."""
+    a = a_max * grip_left(v0, k, grip)
+    v1 = np.sqrt(v0 * v0 + 2.0 * a * ds)
+    if grip > 0.0:
+        a = min(a, a_max * grip_left(v1, k, grip))
+        v1 = np.sqrt(v0 * v0 + 2.0 * a * ds)
+    return v1
+
+
+def plan_rates(accel, stop_decel):
+    """(a_lon, a_brake) of the route plan from the car's speed-up and slow-down limits."""
+    return PLAN_SHARE * accel, PLAN_SHARE * stop_decel
+
+
 def race_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake, marks=(), a_boost=BOOST_ACCEL,
-                 a_full=BRAKE_DECEL, a_stop=STOP_DECEL):
+                 a_full=BRAKE_DECEL, a_stop=STOP_DECEL, grip=None):
     """speed_profile (the track speed) with the driver's marks on top: (speeds, zones).
 
     marks: (waypoint index, BOOST, BRAKE or RESUME), each acting until the next mark:
@@ -253,8 +299,9 @@ def race_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake, marks=(), a_boos
       RESUME  back to the track speed: where that is slower, down at a_stop (pure_pursuit's
               stop_decel, what the car does without a zone).
     Nothing is decided automatically: a BOOST without a BRAKE or RESUME after it keeps going.
-    Zones are '' where the track speed (or the plain slow-down to it) applies."""
-    v = speed_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake)
+    Zones are '' where the track speed (or the plain slow-down to it) applies.
+    grip: as in speed_profile (default GRIP)."""
+    v = speed_profile(xy, closed, vmax, vmin, a_lat, a_lon, a_brake, grip)
     n = len(xy)
     zone = np.array([''] * n, dtype=object)
     if not len(marks) or n < 3:

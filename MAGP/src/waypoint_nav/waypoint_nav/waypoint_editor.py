@@ -30,10 +30,12 @@ r clear all (z brings them back), + / - zoom, 0 whole map, enter save, q quit.
 
 CSV format (same as the legacy race_stack): x,y,speed  in the map frame [m, m, m/s], plus
 zone,mark columns when the route has full-throttle / full-brake marks. The editable points,
-straight lines and marks are kept beside it in <route>.edit.json.
+straight lines and marks are kept beside it in <route>.edit.json, with the route plan its
+speeds were computed from (vmax, vmin, alat, alon, abrake, aboost, afull; alon / abrake are
+0.9 x the car's accel / stop_decel and pure_pursuit plans them again when it starts): reopened, the route
+is planned the same way unless a value is given on the command line.
 """
 import argparse
-import hashlib
 import json
 import os
 import signal
@@ -50,18 +52,37 @@ from waypoint_nav.map_editor import (BUTTON, KOREAN_FONTS, STYLE, ZOOM_STEP, _ic
                                      make_icon, zoomed)
 from scipy.spatial import cKDTree
 
+from waypoint_nav import route_plan
+from waypoint_nav.route_plan import edit_path as _edit_path, file_sha1 as _sha1
+
 from waypoint_nav.path_tools import (BOOST, BOOST_ACCEL, BRAKE, BRAKE_DECEL, RESUME, SPACING,
-                                     STOP_DECEL, build_path, curvature, distance_to_polyline,
+                                     STOP_DECEL, _CAR, PLAN_SHARE, plan_rates, build_path, curvature, distance_to_polyline,
                                      handles_from_path, left_normals, race_profile, racing_line,
                                      read_csv, read_marks, smooth_path, smoothing_fit,
                                      speed_profile, wall_margins, write_csv)
 
 WP_DIR = os.path.expanduser('~/MAGP/MAGP/waypoints')
-LIMIT_DEFAULTS = {'alat': 2.0, 'alon': 6.0}   # used until a route is saved with other values
+LIMIT_DEFAULTS = {'alat': 2.0}   # used until a route is saved with other values
+# speed-up / slow-down: PLAN_SHARE of the car's limits (주행 설정 차 가속 / 차 감속), the same
+# pure_pursuit plans with when it starts; not per route any more (2026-12-29)
+PLAN_ALON, PLAN_ABRAKE = plan_rates(_CAR['accel'], STOP_DECEL)
+# the route plan: the values the CSV speeds are computed from, saved in <route>.edit.json
+# ('plan') so a reopened route is planned the same way on any computer. A value given on the
+# command line wins (the panel always gives vmax, its 차 최고 속도). Routes saved before
+# 2026-12-18 have no plan there: alat / alon then come from this computer's settings()
+PLAN_DEFAULTS = {'vmax': 6.0, 'vmin': 0.5, **LIMIT_DEFAULTS, 'alon': PLAN_ALON, 'abrake': PLAN_ABRAKE,
+                 'aboost': BOOST_ACCEL, 'afull': BRAKE_DECEL}
+# of those, the car's own rates (차 한계, car_limits.yaml through path_tools): always the car's
+# current value, not the saved one, so the plan follows the car; a saved one that differs is told
+CAR_PLAN = ('alon', 'abrake', 'aboost', 'afull')
+PLAN_NAMES_KO = {'vmax': '경로 최고 속도', 'vmin': '경로 최저 속도', 'alat': '경로 횡가속',
+                 'alon': '경로 가속', 'abrake': '경로 감속', 'aboost': '풀악셀 가속',
+                 'afull': '풀브레이크 감속'}
 
 
 def settings():
-    """Where the editor remembers each route's lateral / speed-up values (~/.config/MAGP)."""
+    """Where the editor remembers each route's lateral / speed-up values (~/.config/MAGP).
+    Only a fallback now: <route>.edit.json keeps the whole route plan with the route."""
     from PyQt5 import QtCore
     return QtCore.QSettings('MAGP', 'waypoint_editor')
 
@@ -116,14 +137,16 @@ HELP_KO = {
              '켜져 있으면 버튼이 눌린 모양이고, 점을 고칠 때마다 바로 다시 계산해요.<br>'
              '경로 위에 마우스를 올리면 그 지점의 속도가 작은 상자로 나와요.',
     'save': '경로를 부드럽게 만들고 속도를 계산해서 <b>CSV</b>와 미리보기 <b>PNG</b>로 저장해요.<br>'
-            '같은 이름의 파일은 덮어써요. 아래의 횡가속도·가속 값도 이 경로에 함께 기억돼요.',
+            '같은 이름의 파일은 덮어써요. 경로 계획값(경로 최고 속도·횡가속·가속·감속)도<br>'
+            '이 경로의 .edit.json에 함께 저장돼서, 다시 열면 어느 컴퓨터에서나 같은 값으로 계획해요.',
     'quit': '편집기를 닫아요. <b>저장 안 한 변경은 사라져요.</b>',
-    'alat': '<b>횡가속도</b> [m/s²]: 커브를 도는 속도의 한계.<br>'
+    'alat': '<b>경로 횡가속</b> [m/s²] (경로 계획값): 경로 모양(곡률)으로 커브 속도를 정해 CSV에 넣어요.<br>'
             '높일수록 커브를 빨리 돌지만 타이어가 미끄러질 수 있어요. 조금씩 올려 가며 시험하세요.<br>'
+            '제어판의 <b>차 코너 한계</b>(실제 조향으로 계산, 매 주행 적용)와 따로예요. 둘 중 낮은 쪽이 걸려요.<br>'
             '▲▼는 0.25씩. 바꾸면 속도 색이 자동으로 켜지고, 저장하면 이 경로에 기억돼요.',
-    'alon': '<b>가속</b> [m/s²]: 커브를 빠져나오며 속도를 올리는 정도.<br>'
-            '자율주행의 accel 값보다 크면 차가 따라가지 못해요.<br>'
-            '▲▼는 0.25씩. 바꾸면 속도 색이 자동으로 켜지고, 저장하면 이 경로에 기억돼요.',
+    'alon': '<b>경로 가속 / 감속</b> [m/s²]: 커브를 빠져나오며 속도를 올리는 정도 / 커브 전에 줄이는 정도.<br>'
+            f'제어판 주행 설정의 <b>차 가속 / 차 감속</b> × {PLAN_SHARE:g}로 정해져요 (여기서는 못 바꿔요).<br>'
+            '자율주행이 켜질 때 그 값으로 경로 속도를 다시 계산하니, 주행 설정만 바꾸면 돼요.',
     'mouse': '<b>지도 위 마우스</b><br>'
              '빈 곳 <b>클릭</b>: 경로 맨 끝에 점 추가 (A 키: 마우스 위치에 추가, 원격 접속용)<br>'
              '점을 <b>드래그</b>: 점 이동 (3픽셀 이상 움직여야 이동으로 쳐요)<br>'
@@ -147,11 +170,12 @@ TEXT = {
            'smooth_none': '더 완만하게 할 수 없어요 (벽 여유 때문에 막히거나 이미 충분히 완만함)',
            'walled': '벽 여유: 최소 {d0:.2f} → {d1:.2f} m (점 {m}개 이동, {a}개 추가)',
            'walled_none': '이미 벽에서 최소 {d:.2f} m 떨어져 있어요',
-           'alat': '횡가속도', 'alat_tip': '커브 속도: 높이면 커브를 빨리 돌아요 (타이어가 미끄러지지 않을 만큼만)',
-           'alon': '가속', 'alon_tip': '커브를 빠져나오며 속도를 올리는 정도 (자율주행 accel 이하로)',
+           'alat': '경로 횡가속', 'alat_tip': '경로 계획값. 커브 속도: 높이면 커브를 빨리 돌아요 (제어판 차 코너 한계와 별개, 낮은 쪽이 걸림)',
+           'alon': '경로 가속/감속', 'alon_tip': f'제어판 차 가속 / 차 감속 × {PLAN_SHARE:g} (여기서는 못 바꿔요)',
            'speed': '곡률별 속도 색', 'speed_tip': '파랑 = 느림, 빨강 = 빠름. 점을 옮기면 바로 다시 계산',
            'speed_range': '속도 {v0:.2f}~{v1:.2f} m/s',
-           'cap': '최고 속도 {v:.1f} m/s, 제어판 값',
+           'cap': '경로 최고 속도 {v:.1f} m/s, 제어판 차 최고 속도에서',
+           'plan_diff': '저장된 경로 계획과 달라요: {items}. 저장하면 이 값으로 속도를 다시 계산해요',
            'save': '저장', 'save_tip': '경로를 부드럽게 만들고 속도를 계산해 CSV와 미리보기 PNG로 저장',
            'quit': '종료', 'quit_tip': '저장 안 한 변경은 사라짐',
            'help': '클릭: 점 추가   점 드래그: 이동   경로 드래그: 점 끼우기   빈 곳 드래그: 구간 선택   '
@@ -185,11 +209,12 @@ TEXT = {
            'smooth_none': 'cannot ease further (blocked by wall clearance)',
            'walled': 'wall clearance: min {d0:.2f} -> {d1:.2f} m ({m} moved, {a} added)',
            'walled_none': 'already at least {d:.2f} m from walls',
-           'alat': 'lateral', 'alat_tip': 'corner speed: higher turns faster (as long as the tyres grip)',
-           'alon': 'speed-up', 'alon_tip': 'how fast speed rises out of corners (at most pure_pursuit accel)',
+           'alat': 'route lateral', 'alat_tip': 'route plan: corner speed from the path shape; higher turns faster (the panel car corner limit applies too, the lower wins)',
+           'alon': 'route speed-up/slow-down', 'alon_tip': f'the panel car accel / decel x {PLAN_SHARE:g} (not set here)',
            'speed': 'Speed colours', 'speed_tip': 'blue = slow, red = fast; follows every edit',
            'speed_range': 'speed {v0:.2f}..{v1:.2f} m/s',
-           'cap': 'top speed {v:.1f} m/s, from the panel',
+           'cap': 'route top speed {v:.1f} m/s, from the panel car top speed',
+           'plan_diff': 'route plan differs from the saved one: {items}; saving recomputes the speeds with these',
            'save': 'Save', 'save_tip': 'smooth the path, compute speeds, write CSV and preview PNG',
            'quit': 'Quit', 'quit_tip': 'unsaved changes are lost',
            'help': 'click: add   drag point: move   drag path: insert   drag empty map: select   '
@@ -362,11 +387,25 @@ class Editor:
         self.args = args
         self.map_name = os.path.splitext(os.path.basename(yaml_path))[0]
         self.out_name = out_name or f'{self.map_name}_wp.csv'
-        # values not given on the command line: the ones this route was last saved with
+        # route plan values not given on the command line: the ones this route was saved with
+        # (<route>.edit.json), else this computer's last ones for it (alat / alon), else defaults
+        saved = saved_plan(os.path.join(WP_DIR, self.out_name))
         store = settings()
-        for name, default in LIMIT_DEFAULTS.items():
-            if getattr(args, name, None) is None:
+        self.plan_changed = {}   # saved value -> command line value, told once when it opens
+        for name, default in PLAN_DEFAULTS.items():
+            given = getattr(args, name, None)
+            if given is None and name in CAR_PLAN:
+                given = default
+                setattr(args, name, given)
+            if given is not None:
+                if name in saved and abs(float(given) - saved[name]) > 1e-9:
+                    self.plan_changed[name] = (saved[name], float(given))
+            elif name in saved:
+                setattr(args, name, saved[name])
+            elif name in LIMIT_DEFAULTS:
                 setattr(args, name, store.value(f'{self.out_name}/{name}', default, type=float))
+            else:
+                setattr(args, name, default)
         self.pts = []           # world coordinates
         self.closed = True
         self.history = []       # point lists to go back to with undo
@@ -483,7 +522,12 @@ class Editor:
         self.win.statusBar().addWidget(self.status, 1)
         # lateral grip and speed-up: change them and watch the speed colours, then save
         self.limit_boxes = {}
-        for name, label, lo, hi in (('alat', t['alat'], 1.0, 12.0), ('alon', t['alon'], 0.5, 8.0)):
+        # route plan values, saved with this route; the car limits are the panel's (pure_pursuit -p)
+        plan = QtWidgets.QLabel('경로 계획:' if t is TEXT['ko'] else 'route plan:')
+        plan.setToolTip('이 경로의 속도를 계산할 때 쓰는 값이에요. 차가 낼 수 있는 한계(차 한계)는 제어판에 있어요.'
+                        if t is TEXT['ko'] else 'used to plan this route; the car limits are in the panel')
+        self.win.statusBar().addPermanentWidget(plan)
+        for name, label, lo, hi in (('alat', t['alat'], 1.0, 12.0),):
             self.win.statusBar().addPermanentWidget(QtWidgets.QLabel(label))
             box = QtWidgets.QDoubleSpinBox(minimum=lo, maximum=hi, singleStep=0.25, decimals=2,
                                            value=getattr(args, name))
@@ -493,6 +537,9 @@ class Editor:
             self.win.statusBar().addPermanentWidget(box)
             self.limit_boxes[name] = box
         self.win.statusBar().addPermanentWidget(QtWidgets.QLabel('m/s²'))
+        rates = QtWidgets.QLabel(f'{t["alon"]} {args.alon:.2f} / {args.abrake:.2f} m/s²')
+        rates.setToolTip(HELP_KO['alon'] if t is TEXT['ko'] else t['alon_tip'])
+        self.win.statusBar().addPermanentWidget(rates)
         # when the bar is short the help text gives way, not the status (speed range, saved ...)
         help_label = QtWidgets.QLabel(t['help'])
         if t is TEXT['ko']:
@@ -516,7 +563,18 @@ class Editor:
             sc.activated.connect(slot)
             self.shortcuts.append(sc)
         self.fit_view()
-        self.redraw()
+        self.redraw(self.plan_note())
+
+    def plan_note(self):
+        """The saved route plan values this session plans differently, e.g. the panel's top
+        speed changed since the route was saved: saving recomputes the speeds with them."""
+        if not self.plan_changed:
+            return ''
+        ko = self.t is TEXT['ko']
+        items = ', '.join(f'{PLAN_NAMES_KO[n] if ko else n} {old:g} → {new:g}'
+                          for n, (old, new) in self.plan_changed.items())
+        print(f'route plan differs from the saved one: {items}', flush=True)
+        return self.t['plan_diff'].format(items=items)
 
     # ---------- actions shared by buttons, Qt shortcuts and matplotlib keys ----------
     def act(self, change):
@@ -751,7 +809,7 @@ class Editor:
                  msg or (t['unsaved'] if self.dirty else '')]
         self.status.setText('  ·  '.join(p for p in parts if p))
         a = self.args
-        self.status.setToolTip(f'vmax {a.vmax:.1f} m/s, vmin {a.vmin:.1f} m/s, '
+        self.status.setToolTip(f'route plan: vmax {a.vmax:.1f} m/s, vmin {a.vmin:.1f} m/s, '
                                f'lateral {a.alat:.2f}, speed-up {a.alon:.2f}, '
                                f'slow-down {getattr(a, "abrake", a.alon):.2f}, '
                                f'full throttle {getattr(a, "aboost", BOOST_ACCEL):.2f}, '
@@ -1480,7 +1538,9 @@ class Editor:
             json.dump({'csv_sha1': _sha1(out), 'closed': self.closed,
                        'points': [list(map(float, p)) for p in self.pts],
                        'straight': sorted(g for g in self.straight if g < (n if self.closed else n - 1)),
-                       'marks': [[k, list(map(float, p))] for k, p in self.marks]}, f, indent=1)
+                       'marks': [[k, list(map(float, p))] for k, p in self.marks],
+                       'plan': {k: float(getattr(a, k)) for k in PLAN_DEFAULTS}}, f, indent=1)
+        self.plan_changed = {}
         store = settings()
         for name in LIMIT_DEFAULTS:
             store.setValue(f'{self.out_name}/{name}', float(getattr(a, name)))
@@ -1499,14 +1559,10 @@ class Editor:
         self.redraw(msg)
 
 
-def _edit_path(csv_path):
-    """<route>.edit.json beside <route>.csv: what the editor needs that the CSV does not keep."""
-    return (csv_path[:-4] if csv_path.endswith('.csv') else csv_path) + '.edit.json'
-
-
-def _sha1(path):
-    with open(path, 'rb') as f:
-        return hashlib.sha1(f.read()).hexdigest()
+def saved_plan(csv_path):
+    """The route plan <route>.edit.json keeps for this CSV: {name: value}, only the names in
+    PLAN_DEFAULTS. Empty when there is none or the CSV was changed after it was saved."""
+    return {k: v for k, v in route_plan.saved_plan(csv_path).items() if k in PLAN_DEFAULTS}
 
 
 def _runs_of(mask, closed):
@@ -1544,26 +1600,29 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument('map_yaml')
     p.add_argument('--out', default=None, help='CSV file name in ~/MAGP/MAGP/waypoints')
-    p.add_argument('--vmax', type=float, default=6.0,
-                   help='speed cap stored in the CSV [m/s]; drive speed is set by pure_pursuit max_speed')
-    p.add_argument('--vmin', type=float, default=0.5,
-                   help='min speed [m/s]; below ~0.5 the sensorless motor cogs')
+    p.add_argument('--vmax', type=float, default=None,
+                   help='speed cap stored in the CSV [m/s]; drive speed is set by pure_pursuit max_speed. '
+                        f'default: as saved with this route, else {PLAN_DEFAULTS["vmax"]}')
+    p.add_argument('--vmin', type=float, default=None,
+                   help='min speed [m/s]; below ~0.5 the sensorless motor cogs. '
+                        f'default: as saved with this route, else {PLAN_DEFAULTS["vmin"]}')
     p.add_argument('--alat', type=float, default=None,
                    help=f'max lateral accel [m/s^2]; default: as last saved for this route, '
                         f'else {LIMIT_DEFAULTS["alat"]}')
     p.add_argument('--alon', type=float, default=None,
-                   help='speed-up out of corners [m/s^2], at most pure_pursuit accel; default: as '
-                        f'last saved for this route, else {LIMIT_DEFAULTS["alon"]}')
-    p.add_argument('--abrake', type=float, default=1.5,
-                   help='slow-down before corners [m/s^2]; keep below pure_pursuit stop_decel')
+                   help='speed-up out of corners [m/s^2], to try a value only: pure_pursuit plans '
+                        f'with {PLAN_SHARE:g} x the car accel limit. default: that ({PLAN_ALON:.2f})')
+    p.add_argument('--abrake', type=float, default=None,
+                   help='slow-down before corners [m/s^2], to try a value only: pure_pursuit plans '
+                        f'with {PLAN_SHARE:g} x the car stop_decel. default: that ({PLAN_ABRAKE:.2f})')
     p.add_argument('--wall_clearance', type=float, default=0.40,
                    help='keep-off-walls tool: path to wall distance [m] (half car width 0.21 + margin)')
-    p.add_argument('--aboost', type=float, default=BOOST_ACCEL,
-                   help='speed-up from a full-throttle mark [m/s^2]; keep it equal to pure_pursuit '
-                        'boost_accel (both default to path_tools.BOOST_ACCEL)')
-    p.add_argument('--afull', type=float, default=BRAKE_DECEL,
-                   help='braking from a full-brake mark [m/s^2]; keep it equal to pure_pursuit '
-                        'brake_decel (both default to path_tools.BRAKE_DECEL)')
+    p.add_argument('--aboost', type=float, default=None,
+                   help='speed-up from a full-throttle mark [m/s^2]; default: boost_accel in '
+                        'car_limits.yaml, which pure_pursuit drives with')
+    p.add_argument('--afull', type=float, default=None,
+                   help='braking from a full-brake mark [m/s^2]; default: brake_decel in '
+                        'car_limits.yaml, which pure_pursuit drives with')
     p.add_argument('--race_clearance', type=float, default=0.25,
                    help='racing line: path to wall distance [m] (half car width 0.135 + margin)')
     p.add_argument('--margin_cap', type=float, default=0.2,

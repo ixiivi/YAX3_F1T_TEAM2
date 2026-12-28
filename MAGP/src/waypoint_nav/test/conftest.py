@@ -15,6 +15,9 @@ import pytest
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WS = os.path.dirname(os.path.dirname(PKG))          # .../MAGP
 sys.path.insert(0, PKG)
+# the tests use car_limits.DEFAULTS, not the car's tuned car_limits.yaml (set before
+# path_tools reads it on import); test_car_limits checks the real file separately
+os.environ['MAGP_CAR_LIMITS'] = os.path.join(PKG, 'test', 'no_such_car_limits.yaml')
 
 ROS_MODULES = ['rclpy', 'rclpy.duration', 'rclpy.executors', 'rclpy.node', 'rclpy.qos',
                'rclpy.time', 'ackermann_msgs', 'ackermann_msgs.msg', 'geometry_msgs',

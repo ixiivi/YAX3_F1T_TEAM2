@@ -1,0 +1,36 @@
+# 차 한계 (car limits): what this car can do, one place for every program.
+# pure_pursuit takes its defaults from here (Jetson panel, Mac panel server and plain ros2 run alike),
+# the waypoint editor plans full throttle / full brake / slow-down with it, and the control panel's
+# 주행 설정 shows and changes accel and steer_alat here. No rebuild needed: read when a program starts.
+# The route plan (경로 횡가속, 경로 가속, ...) is not here: it is saved with each route (.edit.json).
+# The car follows the lower of the two. Units m/s^2.
+
+# speed-up. Was 7.0 (panel maximum, 2026-11-15), then 6.75; capped at the floor grip (4.5, map
+# 1222) on 2026-12-29: the tyres hold no more along the car than across it. The VESC speed ramp
+# (28000 ERPM/s) allows about 6. The 직선 가감속 테스트 measures it (at most grip)
+accel: 4.5
+
+# corner speed from the steering about to be used: v <= sqrt(steer_alat * radius), 0 = off.
+# 12.0 = the panel maximum (2026-11-15); on the rubber floor corners peaked at about 8 without sliding
+steer_alat: 4.5
+
+# the same in a full-throttle zone (corner exits speed up early). Rubber floor, 2026-11-15
+boost_steer_alat: 4.5
+
+# plain slow-down (space, slower corners, after a back-to-track mark). 3.3 on test 2026-11-14:
+# logs show the car itself stops at 3.0-3.4 at most, harder only locks the wheels
+stop_decel: 3.3
+
+# full-throttle zone speed-up. Was 6.0; capped at the floor grip on 2026-12-29
+boost_accel: 4.5
+
+# full-brake zone slow-down
+brake_decel: 4.0
+
+# floor grip: the most acceleration the tyres hold, in any direction together (friction circle).
+# The route plan then lets no corner ask for more sideways, and in a corner only accelerates or
+# brakes with what grip is left: sqrt(1 - (sideways / grip)^2) of accel / brake.
+# 0 = off (plan as before). 바닥 그립 측정 in the panel measures it from the run records
+# (2026-12: map 1222 5.1, DLAB 4.8, 1946 5.1, rubber race floor 7.6). pure_pursuit plans the
+# route's speeds again with it (and with 0.9 x accel / stop_decel) every time it starts
+grip: 4.5

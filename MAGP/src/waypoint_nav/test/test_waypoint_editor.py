@@ -1,5 +1,6 @@
 """waypoint_editor mouse editing, on real maps and routes, saving only to a temp folder."""
 import glob
+import json
 import math
 import os
 import shutil
@@ -251,27 +252,109 @@ def test_keep_off_walls_leaves_a_clear_route_alone(editor):
     assert ed.pts == held and len(ed.history) == steps
 
 
-def test_lateral_and_speed_up_values_come_back_after_save_and_reopen(editor, tmp_path, monkeypatch):
+def test_lateral_value_comes_back_after_save_and_reopen(editor, tmp_path, monkeypatch):
+    """The lateral accel is the route's own; speed-up / slow-down are 0.9 x the car's limits
+    (the same pure_pursuit re-plans with), not kept per route and not set in the editor."""
     from PyQt5 import QtCore
     ini = str(tmp_path / 'settings.ini')
     monkeypatch.setattr(we, 'settings', lambda: QtCore.QSettings(ini, QtCore.QSettings.IniFormat))
     monkeypatch.setattr(we, 'WP_DIR', str(tmp_path))
 
     def fresh():
-        args = types.SimpleNamespace(vmax=6.0, vmin=0.5, alat=None, alon=None, abrake=1.5,
+        args = types.SimpleNamespace(vmax=6.0, vmin=0.5, alat=None, alon=None, abrake=None,
                                      wall_clearance=0.40)
         return we.Editor(map_path('lobby'), None, args)
     shutil.copy(waypoint_path('lobby'), tmp_path / 'lobby_wp.csv')
     ed = fresh()
-    assert ed.args.alat == we.LIMIT_DEFAULTS['alat'] and ed.args.alon == we.LIMIT_DEFAULTS['alon']
+    assert ed.args.alat == we.LIMIT_DEFAULTS['alat']
+    assert (ed.args.alon, ed.args.abrake) == (we.PLAN_ALON, we.PLAN_ABRAKE)
+    assert 'alon' not in ed.limit_boxes
     ed.limit_boxes['alat'].setValue(2.75)
-    ed.limit_boxes['alon'].setValue(4.0)
     ed.save()
     we.plt.close(ed.fig)
     again = fresh()
-    assert again.args.alat == 2.75 and again.args.alon == 4.0
-    assert again.limit_boxes['alat'].value() == 2.75 and again.limit_boxes['alon'].value() == 4.0
+    assert again.args.alat == 2.75 and again.limit_boxes['alat'].value() == 2.75
+    assert (again.args.alon, again.args.abrake) == (we.PLAN_ALON, we.PLAN_ABRAKE)
     we.plt.close(again.fig)
+
+
+def test_the_route_plan_is_saved_with_the_route_and_planned_the_same_on_reopen(editor, tmp_path,
+                                                                                 monkeypatch):
+    """The plan travels in <route>.edit.json: another computer (empty settings) plans the same."""
+    from PyQt5 import QtCore
+    monkeypatch.setattr(we, 'WP_DIR', str(tmp_path))
+    shutil.copy(waypoint_path('lobby'), tmp_path / 'lobby_wp.csv')
+    plan = dict(vmax=4.5, vmin=0.6, alat=3.25, alon=5.0, abrake=2.0, aboost=5.5, afull=3.5)
+    ed = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, **plan))
+    ed.save()
+    we.plt.close(ed.fig)
+    assert we.saved_plan(str(tmp_path / 'lobby_wp.csv')) == plan
+    # another computer: nothing in its settings, nothing on the command line
+    other = str(tmp_path / 'other.ini')
+    monkeypatch.setattr(we, 'settings', lambda: QtCore.QSettings(other, QtCore.QSettings.IniFormat))
+    names = dict.fromkeys(we.PLAN_DEFAULTS)
+    again = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, **names))
+    route = {k: v for k, v in plan.items() if k not in we.CAR_PLAN}
+    assert {k: getattr(again.args, k) for k in route} == route
+    # speed-up / slow-down and full throttle / full brake are the car's (car_limits.yaml), not
+    # the saved ones: told
+    assert again.args.aboost == we.BOOST_ACCEL and again.args.afull == we.BRAKE_DECEL
+    assert (again.args.alon, again.args.abrake) == (we.PLAN_ALON, we.PLAN_ABRAKE)
+    assert again.plan_changed == {'alon': (5.0, we.PLAN_ALON), 'abrake': (2.0, we.PLAN_ABRAKE),
+                                  'aboost': (5.5, we.BOOST_ACCEL), 'afull': (3.5, we.BRAKE_DECEL)}
+    assert '풀악셀 가속' in again.plan_note() or 'aboost' in again.plan_note()
+    we.plt.close(again.fig)
+    # with the car's values saved, a reopened route is planned exactly as it was saved
+    car = dict(plan, alon=we.PLAN_ALON, abrake=we.PLAN_ABRAKE, aboost=we.BOOST_ACCEL,
+               afull=we.BRAKE_DECEL)
+    ed = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, **car))
+    v_saved = ed.profile()[1]
+    ed.save()
+    we.plt.close(ed.fig)
+    again = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, **names))
+    assert {k: getattr(again.args, k) for k in car} == car
+    assert again.plan_changed == {} and again.plan_note() == ''
+    assert np.allclose(again.profile()[1], v_saved)
+    we.plt.close(again.fig)
+
+
+def test_a_command_line_value_wins_over_the_saved_plan_and_is_told(editor, tmp_path, monkeypatch):
+    """The panel always passes its top speed: when it changed since the route was saved, the
+    editor plans with the new one and says so, and saving records it."""
+    monkeypatch.setattr(we, 'WP_DIR', str(tmp_path))
+    shutil.copy(waypoint_path('lobby'), tmp_path / 'lobby_wp.csv')
+    ed = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, vmax=4.0))
+    ed.save()
+    we.plt.close(ed.fig)
+    again = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, vmax=2.0))
+    assert again.args.vmax == 2.0
+    assert again.plan_changed == {'vmax': (4.0, 2.0)}
+    assert '4 → 2' in again.plan_note()
+    again.save()
+    assert again.plan_changed == {}
+    assert we.saved_plan(str(tmp_path / 'lobby_wp.csv'))['vmax'] == 2.0
+    we.plt.close(again.fig)
+
+
+def test_a_plan_from_a_changed_csv_or_an_old_edit_file_is_not_used(editor, tmp_path, monkeypatch):
+    monkeypatch.setattr(we, 'WP_DIR', str(tmp_path))
+    csv = tmp_path / 'lobby_wp.csv'
+    shutil.copy(waypoint_path('lobby'), csv)
+    ed = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, vmax=4.0))
+    ed.save()
+    we.plt.close(ed.fig)
+    assert we.saved_plan(str(csv))['vmax'] == 4.0
+    # an edit file saved before the plan was kept: no plan, the defaults apply
+    path = tmp_path / 'lobby_wp.edit.json'
+    kept = json.loads(path.read_text())
+    del kept['plan']
+    path.write_text(json.dumps(kept))
+    assert we.saved_plan(str(csv)) == {}
+    # the CSV changed after saving (another tool wrote it): its plan no longer describes it
+    kept['plan'] = {'vmax': 4.0}
+    path.write_text(json.dumps(kept))
+    csv.write_text(csv.read_text() + '\n')
+    assert we.saved_plan(str(csv)) == {}
 
 
 # ---------- selection, straight lines, marks, racing line ----------
@@ -433,3 +516,39 @@ def test_a_selection_tool_keeps_the_loop_start_and_a_tiny_selection_changes_noth
     ed.sel = (tuple(xy[5]), tuple(xy[5]), tuple(xy[6]))
     ed.smooth()
     assert ed.pts == held
+
+
+@pytest.mark.parametrize('with_marks', [False, True])
+def test_pure_pursuit_replans_a_route_as_the_editor_saved_it(editor, tmp_path, monkeypatch, with_marks):
+    """pure_pursuit plans the speeds again at start with the car limits: with the limits the
+    editor saved with, it gets the CSV speeds and zones back; with a lower car slow-down, the
+    braking for corners starts earlier and nothing is faster."""
+    from waypoint_nav.pure_pursuit import load_zones, replan_speeds
+    monkeypatch.setattr(we, 'WP_DIR', str(tmp_path))
+    shutil.copy(waypoint_path('lobby'), tmp_path / 'lobby_wp.csv')
+    names = dict.fromkeys(we.PLAN_DEFAULTS)
+    ed = we.Editor(map_path('lobby'), None, types.SimpleNamespace(wall_clearance=0.40, **names))
+    if with_marks:
+        xy = ed.build()[0]
+        ed.marks = [[we.BOOST, tuple(xy[len(xy) // 5])], [we.BRAKE, tuple(xy[len(xy) // 2])]]
+    ed.save()
+    we.plt.close(ed.fig)
+    path = str(tmp_path / 'lobby_wp.csv')
+    saved = np.loadtxt(path, delimiter=',', skiprows=1, usecols=2)
+    car = dict(accel=we._CAR['accel'], stop_decel=we.STOP_DECEL, boost_accel=we.BOOST_ACCEL,
+               brake_decel=we.BRAKE_DECEL, grip=pt.GRIP)
+    v, zone, note = replan_speeds(path, **car)
+    assert v is not None, note
+    assert np.abs(v - saved).max() < 0.01
+    assert list(zone) == list(load_zones(path))
+    assert (zone != '').any() == with_marks
+    slower, _, _ = replan_speeds(path, **dict(car, stop_decel=car['stop_decel'] / 2))
+    assert (slower <= v + 1e-9).all() and slower.sum() < v.sum() - 1.0
+
+
+def test_replan_keeps_the_csv_of_a_route_without_a_plan(tmp_path):
+    from waypoint_nav.pure_pursuit import replan_speeds
+    path = str(tmp_path / 'old_wp.csv')
+    shutil.copy(waypoint_path('lobby'), path)         # no .edit.json beside it
+    v, zone, note = replan_speeds(path, 4.5, 3.3, 4.5, 4.0, 4.5)
+    assert v is None and 'CSV' in note

@@ -99,3 +99,17 @@ def test_full_brake_after_a_zone_that_wraps_past_the_lap_start():
     # same answer as the same marks on a path that starts at the full-throttle mark
     v2, zone2 = profile(np.roll(xy, -boost, axis=0), [(0, pt.BOOST), ((brake - boost) % n, pt.BRAKE)])
     assert np.allclose(np.roll(v2, boost), v) and (np.roll(zone2, boost) == zone).all()
+
+
+def test_after_back_to_track_it_slows_down_at_the_cars_stop_decel():
+    """The plan slows down after a back-to-track mark at STOP_DECEL, which is also pure_pursuit's
+    stop_decel (car_limits.yaml since 2026-12-18; the editor planned 3.0 while the car did 3.3)."""
+    from waypoint_nav.car_limits import DEFAULTS
+    assert pt.STOP_DECEL == DEFAULTS['stop_decel'] == 3.3   # conftest: no car file
+    xy = oval()
+    i, j = 0, len(xy) // 3
+    v, _ = profile(xy, [(i, pt.BOOST), (j, pt.RESUME)], vmax=20.0)
+    track = profile(xy, [], vmax=20.0)[0]
+    ds = np.linalg.norm(np.diff(xy[j:j + 4], axis=0), axis=1)
+    assert v[j + 1] > track[j + 1] + 0.5          # still well above the track speed here
+    assert v[j] ** 2 - v[j + 1] ** 2 == pytest.approx(2 * pt.STOP_DECEL * ds[0], rel=1e-6)
