@@ -24,6 +24,9 @@ setup(
             'rviz_waypoints = waypoint_nav.rviz_waypoints:main',
             'global_localize = waypoint_nav.global_localize:main',
             'scan_throttle = waypoint_nav.scan_throttle:main',
+            'grip_estimate = waypoint_nav.grip:main',
+            'accel_test = waypoint_nav.accel_test:main',
+            'straight_test = waypoint_nav.straight_test:main',
         ],
     },
 )
